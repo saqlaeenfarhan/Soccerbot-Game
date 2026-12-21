@@ -1,0 +1,382 @@
+"""Automated headless verification tests for Robo Soccer 3D Simulator."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from panda3d.core import NodePath, Point3, Vec3
+
+from soccerbot.ai import AI_DIFFICULTIES, AI_PLAYSTYLES, SoccerBotAI
+from soccerbot.audio import ensure_audio_assets
+from soccerbot.bot_config import BRACKET_SHAPES, BotConfig, load_all_presets, save_bot_preset
+from soccerbot.constants import (
+    ARENA_HALF_L,
+    DEADLOCK_LIMIT_SEC,
+    HALF_DURATION_SEC,
+    POINTS_PER_FOUL,
+    POINTS_PER_GOAL,
+    TEAM_A,
+    TEAM_B,
+)
+from soccerbot.controls import (
+    PROMPT_GLYPHS,
+    compute_gamepad_tracks,
+    detect_controller_family,
+    mix_rc_to_tracks,
+)
+from soccerbot.geometry import build_arena_visuals, build_ball_visual, build_bot_visual
+from soccerbot.physics import CollisionReport, RoboSoccerPhysics
+from soccerbot.referee import MatchReferee
+from soccerbot.replay import GoalReplayRecorder
+from soccerbot.textures import (
+    _make_arena_floor,
+    _make_ball_texture,
+    _make_chassis_texture,
+    _make_hall_floor,
+    _make_wall_banner,
+)
+
+
+class TestRoboSoccerRulesAndPhysics(unittest.TestCase):
+    def test_rulebook_validation_limits(self) -> None:
+        valid = BotConfig()
+        ok, errs = valid.validate()
+        self.assertTrue(ok, f"Default bot should be valid: {errs}")
+
+        # Grabbing angle < 90 deg must fail
+        bad_angle = BotConfig(bracket_angle_deg=75.0)
+        ok, errs = bad_angle.validate()
+        self.assertFalse(ok)
+        self.assertTrue(any("90" in e for e in errs))
+
+        # Bracket length > 20 cm must fail
+        bad_len = BotConfig(bracket_length_cm=22.5)
+        ok, _ = bad_len.validate()
+        self.assertFalse(ok)
+
+        # Weight > 3.0 kg must fail
+        bad_wt = BotConfig(weight_kg=3.4)
+        ok, _ = bad_wt.validate()
+        self.assertFalse(ok)
+
+        # Voltage outside 12-24V must fail
+        bad_v = BotConfig(voltage_v=28.0)
+        ok, _ = bad_v.validate()
+        self.assertFalse(ok)
+
+        # Clamped config must always pass rulebook validation
+        ok, errs = bad_angle.clamped().validate()
+        self.assertTrue(ok, f"Clamped bot must pass: {errs}")
+
+    def test_json_preset_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "test_bot.json"
+            cfg = BotConfig(name="Test Striker", bracket_shape="u_cradle", voltage_v=22.5, weight_kg=2.3)
+            save_bot_preset(cfg, fp)
+            self.assertTrue(fp.exists())
+            loaded = BotConfig.from_dict(__import__("json").loads(fp.read_text(encoding="utf-8")))
+            self.assertEqual(loaded.name, "Test Striker")
+            self.assertEqual(loaded.bracket_shape, "u_cradle")
+            self.assertAlmostEqual(loaded.voltage_v, 22.5, places=1)
+
+        presets = load_all_presets()
+        self.assertGreaterEqual(len(presets), 4)
+
+    def test_procedural_textures_and_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for fn, name in (
+                (_make_arena_floor, "arena.png"),
+                (_make_wall_banner, "banner.png"),
+                (_make_hall_floor, "hall.png"),
+                (_make_ball_texture, "ball.png"),
+                (_make_chassis_texture, "chassis.png"),
+            ):
+                p = d / name
+                fn(p)
+                self.assertTrue(p.exists() and p.stat().st_size > 1000)
+
+            wavs = ensure_audio_assets(d / "wavs")
+            self.assertIn("motor_loop", wavs)
+            self.assertIn("whistle_double", wavs)
+            self.assertIn("goal_horn", wavs)
+            for wp in wavs.values():
+                self.assertTrue(wp.exists() and wp.stat().st_size > 500)
+
+    def test_procedural_3d_geometry_all_brackets(self) -> None:
+        root = NodePath("test_scene")
+        arena = build_arena_visuals(root, {})
+        self.assertFalse(arena.isEmpty())
+        ball = build_ball_visual(root, {})
+        self.assertFalse(ball.isEmpty())
+        for shape in BRACKET_SHAPES:
+            cfg = BotConfig(bracket_shape=shape, bracket_angle_deg=105.0, bracket_length_cm=18.0)
+            vis, wheels, led = build_bot_visual(root, cfg, {}, shape)
+            self.assertFalse(vis.isEmpty())
+            self.assertEqual(len(wheels), 4)
+            self.assertFalse(led.isEmpty())
+
+    def test_physics_driving_and_goal_scoring(self) -> None:
+        root = NodePath("phys_test")
+        cfg_a = BotConfig(bracket_shape="u_cradle", voltage_v=22.0, weight_kg=2.4)
+        cfg_b = BotConfig(bracket_shape="wedge", voltage_v=20.0, weight_kg=2.5)
+        phys = RoboSoccerPhysics(root, cfg_a, cfg_b)
+
+        # Move Team B out of the way and let Team A sprint straight through the ball into East (+X) goal
+        phys.bots[TEAM_B].reset_pose(Point3(0.5, 0.72, 0.035), 180.0)
+        start_x = phys.bots[TEAM_A].np.getX()
+
+        scored = None
+        for _ in range(260):  # ~4.3s at 60 Hz
+            rep = phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=True, apply_damage=True)
+            if rep.goal_scored_by is not None:
+                scored = rep.goal_scored_by
+                break
+
+        self.assertGreater(phys.bots[TEAM_A].np.getX(), start_x + 0.5)
+        self.assertEqual(scored, TEAM_A, "Team A driving straight through kickoff ball should score in +X goal")
+        self.assertLess(phys.bots[TEAM_A].battery_pct, 100.0, "Driving should consume battery")
+        phys.cleanup()
+
+    def test_rear_hit_foul_and_damage(self) -> None:
+        root = NodePath("foul_test")
+        phys = RoboSoccerPhysics(root, BotConfig(voltage_v=24.0, weight_kg=2.8), BotConfig(weight_kg=2.0))
+        # Position Bot B facing +X ahead of Bot A; Bot A charges straight into Bot B's rear
+        phys.bots[TEAM_A].reset_pose(Point3(-0.45, 0.0, 0.035), 0.0)
+        phys.bots[TEAM_B].reset_pose(Point3(0.25, 0.0, 0.035), 0.0)
+        phys.ball_np.setPos(0.0, 0.75, 0.04)
+
+        foul_offender = None
+        for _ in range(90):
+            rep = phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=True, apply_damage=True)
+            if rep.rear_foul_offender is not None:
+                foul_offender = rep.rear_foul_offender
+                break
+
+        self.assertEqual(foul_offender, TEAM_A, "Hitting opponent from behind must trigger rear-hit foul")
+        self.assertLess(phys.bots[TEAM_B].integrity_pct(), 100.0, "Hard rear hit must deal structural damage")
+        phys.cleanup()
+
+    def test_referee_deadlock_resets_repair_and_dq(self) -> None:
+        root = NodePath("ref_test")
+        phys = RoboSoccerPhysics(root, BotConfig(), BotConfig())
+        ref = MatchReferee("BlueBot", "GreenBot", freeplay=False, enable_warmup=False, enable_replay=False)
+        ref.phase = MatchReferee.PHASE_PLAYING
+
+        # 1. Free reset (1st free, 2nd foul -1 pt) — must reset BOTH bots and ball to starting positions!
+        phys.bots[TEAM_A].reset_pose(Point3(0.3, 0.4, 0.035), 45.0)
+        phys.bots[TEAM_B].reset_pose(Point3(-0.2, -0.3, 0.035), 110.0)
+        phys.ball_np.setPos(0.8, -0.5, 0.04)
+        ref.request_free_reset(TEAM_A, phys)
+        self.assertEqual(ref.teams[TEAM_A].free_resets_left, 0)
+        self.assertEqual(ref.teams[TEAM_A].score, 0)
+        self.assertAlmostEqual(phys.bots[TEAM_A].np.getX(), -0.92, places=2)
+        self.assertAlmostEqual(phys.bots[TEAM_B].np.getX(), 0.92, places=2)
+        self.assertAlmostEqual(phys.ball_np.getX(), 0.0, places=2)
+        self.assertAlmostEqual(phys.ball_np.getY(), 0.0, places=2)
+
+        ref.phase = MatchReferee.PHASE_PLAYING
+        ref.request_free_reset(TEAM_A, phys)
+        self.assertEqual(ref.teams[TEAM_A].score, POINTS_PER_FOUL)
+        self.assertEqual(ref.teams[TEAM_A].fouls, 1)
+
+        # 2. Goal awards +10 points
+        ref.phase = MatchReferee.PHASE_PLAYING
+        ref.update(0.05, phys, CollisionReport(goal_scored_by=TEAM_A))
+        self.assertEqual(ref.teams[TEAM_A].goals, 1)
+        self.assertEqual(ref.teams[TEAM_A].score, POINTS_PER_GOAL + POINTS_PER_FOUL)
+
+        # 3. 7-second deadlock triggers full restart (both bots + ball to starting marks)
+        ref.phase = MatchReferee.PHASE_PLAYING
+        phys.ball_np.setPos(0.6, 0.4, 0.04)
+        for _ in range(72):
+            ref.update(0.1, phys, CollisionReport(both_pushing_ball=True))
+        self.assertEqual(ref.phase, MatchReferee.PHASE_COUNTDOWN)
+        self.assertIn("DEADLOCK", ref.callout_text)
+        self.assertAlmostEqual(phys.ball_np.getX(), 0.0, places=2)
+        self.assertAlmostEqual(phys.bots[TEAM_A].np.getX(), -0.92, places=2)
+        self.assertAlmostEqual(phys.bots[TEAM_B].np.getX(), 0.92, places=2)
+
+        # 3b. Tangled bots referee restart resets BOTH bots AND ball to starting marks
+        ref.phase = MatchReferee.PHASE_PLAYING
+        phys.bots[TEAM_A].reset_pose(Point3(0.2, 0.2, 0.035), 30.0)
+        phys.bots[TEAM_B].reset_pose(Point3(0.4, 0.2, 0.035), 210.0)
+        phys.ball_np.setPos(-0.7, 0.5, 0.04)
+        for _ in range(38):
+            ref.update(0.1, phys, CollisionReport(bots_in_contact=True, both_pushing_ball=False))
+        self.assertEqual(ref.phase, MatchReferee.PHASE_COUNTDOWN)
+        self.assertAlmostEqual(phys.ball_np.getX(), 0.0, places=2)
+        self.assertAlmostEqual(phys.bots[TEAM_A].np.getX(), -0.92, places=2)
+        self.assertAlmostEqual(phys.bots[TEAM_B].np.getX(), 0.92, places=2)
+
+        # 4. Mid-match repair timeout restores integrity, deducts -1 pt/10s, and resets BOTH bots + ball
+        ref.phase = MatchReferee.PHASE_PLAYING
+        phys.bots[TEAM_A].reset_pose(Point3(0.5, 0.4, 0.035), 10.0)
+        phys.ball_np.setPos(0.9, -0.3, 0.04)
+        phys.bots[TEAM_B].integrity = phys.bots[TEAM_B].max_integrity * 0.4
+        phys.bots[TEAM_B].battery_pct = 30.0
+        self.assertTrue(ref.start_repair_timeout(TEAM_B, phys))
+        # Simulate 3.0 real seconds -> 20 simulated seconds -> -2 pts penalty
+        for _ in range(30):
+            ref.update(0.1, phys, None)
+        self.assertGreater(phys.bots[TEAM_B].integrity_pct(), 60.0)
+        self.assertGreaterEqual(ref.teams[TEAM_B].repair_penalty_pts, 2)
+        ref.finish_repair_timeout(phys)
+        self.assertEqual(ref.phase, MatchReferee.PHASE_COUNTDOWN)
+        self.assertAlmostEqual(phys.ball_np.getX(), 0.0, places=2)
+        self.assertAlmostEqual(phys.bots[TEAM_A].np.getX(), -0.92, places=2)
+        self.assertAlmostEqual(phys.bots[TEAM_B].np.getX(), 0.92, places=2)
+
+        # 5. Reckless rear-hit permanent damage triggers DQ
+        ref.phase = MatchReferee.PHASE_PLAYING
+        ref.update(0.05, phys, CollisionReport(rear_foul_offender=TEAM_A, rear_foul_reckless_dq=True))
+        self.assertEqual(ref.phase, MatchReferee.PHASE_FINISHED)
+        self.assertTrue(ref.teams[TEAM_A].disqualified)
+        self.assertEqual(ref.winner_team, TEAM_B)
+        phys.cleanup()
+
+    def test_ai_and_replay_and_controls(self) -> None:
+        # Controls mixer sanity
+        l, r = mix_rc_to_tracks(1.0, 0.0)
+        self.assertAlmostEqual(l, 1.0)
+        self.assertAlmostEqual(r, 1.0)
+        l, r = mix_rc_to_tracks(0.0, 1.0)  # Spin left CCW -> right forward, left reverse
+        self.assertLess(l, 0.0)
+        self.assertGreater(r, 0.0)
+
+        # All 3 difficulties x 3 playstyles produce valid bounded motor tracks
+        root = NodePath("ai_test")
+        phys = RoboSoccerPhysics(root, BotConfig(), BotConfig())
+        for diff in AI_DIFFICULTIES:
+            for style in AI_PLAYSTYLES:
+                ai = SoccerBotAI(TEAM_B, difficulty=diff, playstyle=style)
+                cl, cr = ai.compute_tracks(
+                    phys.bots[TEAM_B],
+                    phys.bots[TEAM_A],
+                    phys.ball_np.getPos(),
+                    Vec3(0.2, -0.1, 0.0),
+                    1.0 / 60.0,
+                )
+                self.assertTrue(-1.0 <= cl <= 1.0 and -1.0 <= cr <= 1.0)
+
+        # Replay buffer records & plays back frames including wheel spin angles
+        rec = GoalReplayRecorder()
+        for i in range(30):
+            rec.record(
+                1.0 / 60.0,
+                phys.bots[TEAM_A].np,
+                phys.bots[TEAM_B].np,
+                phys.ball_np,
+                wheel_spins=(i * 0.4, i * 0.4, -i * 0.2, -i * 0.2),
+            )
+        self.assertTrue(rec.start_playback())
+        f0 = rec.step_playback(1.0 / 60.0)
+        f1 = rec.step_playback(0.25)
+        self.assertIsNotNone(f0)
+        self.assertIsNotNone(f1)
+        self.assertGreater(f1.spin_al, f0.spin_al, "Replay must animate recorded wheel spin angles")
+
+        # Verify goal celebration & replay can both be skipped immediately back to kickoff
+        ref = MatchReferee("A", "B", freeplay=False, enable_warmup=False, enable_replay=True)
+        ref.phase = MatchReferee.PHASE_GOAL_CELEBRATION
+        ref.finish_goal_replay(phys)
+        self.assertEqual(ref.phase, MatchReferee.PHASE_COUNTDOWN)
+        ref.phase = MatchReferee.PHASE_GOAL_REPLAY
+        ref.finish_goal_replay(phys)
+        self.assertEqual(ref.phase, MatchReferee.PHASE_COUNTDOWN)
+        phys.cleanup()
+
+    def test_low_flat_wedge_level_no_jump_and_inward_pocket(self) -> None:
+        """Verify Low Flat Wedge sits level, does not jump over opponents, and carries ball in inward pocket."""
+        root = NodePath("wedge_level_test")
+        wedge_cfg = BotConfig(
+            bracket_shape="wedge",
+            bracket_length_cm=18.5,
+            bracket_depth_cm=5.5,
+            bracket_height_cm=6.2,
+            bracket_clearance_cm=0.3,
+            pocket_depth_cm=4.2,
+            weight_kg=2.6,
+            voltage_v=22.0,
+        )
+        ok, errs = wedge_cfg.validate()
+        self.assertTrue(ok, f"Custom wedge config should be valid: {errs}")
+        opp_cfg = BotConfig(bracket_shape="u_cradle", weight_kg=2.4, voltage_v=20.0)
+        phys = RoboSoccerPhysics(root, wedge_cfg, opp_cfg)
+
+        # 1. Static settle: bot must sit dead-level (up.z > 0.99, no nose-up tilt)
+        for _ in range(40):
+            phys.step(1.0 / 60.0, ((0.0, 0.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+        self.assertGreater(phys.bots[TEAM_A].up_vec().z, 0.99, "Wedge bot must sit flat on floor")
+        self.assertLess(abs(phys.bots[TEAM_A].forward_vec().z), 0.03, "Wedge bot must not pitch nose-up")
+
+        # 2. Full-speed head-on clash: wedge bot must NOT jump over opponent (max Z stays low!)
+        phys.ball_np.setPos(0.0, 0.72, 0.04)
+        phys.bots[TEAM_A].reset_pose(Point3(-0.60, 0.0, 0.035), 0.0)
+        phys.bots[TEAM_B].reset_pose(Point3(0.60, 0.0, 0.035), 180.0)
+        max_z = 0.0
+        for _ in range(110):
+            phys.step(1.0 / 60.0, ((1.0, 1.0), (1.0, 1.0)), drain_battery=False, apply_damage=False)
+            max_z = max(max_z, phys.bots[TEAM_A].np.getZ(), phys.bots[TEAM_B].np.getZ())
+        self.assertLess(max_z, 0.075, f"Bots should stay planted instead of jumping over each other (max_z={max_z:.3f})")
+
+        # 3. Inward pocket ball control: wedge pushes center ball straight into +X goal
+        phys.reset_kickoff()
+        phys.bots[TEAM_B].reset_pose(Point3(0.5, 0.72, 0.035), 180.0)
+        scored = None
+        for _ in range(260):
+            rep = phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+            if rep.goal_scored_by is not None:
+                scored = rep.goal_scored_by
+                break
+        self.assertEqual(scored, TEAM_A, "Low Flat Wedge with inward ball pocket should carry & score cleanly")
+        phys.cleanup()
+
+    def test_gamepad_modes_and_controller_detection(self) -> None:
+        # 1. Dual-Stick RC (Type 1): Left Y = throttle, Right X = steer
+        l, r = compute_gamepad_tracks(lx=0.0, ly=1.0, rx=0.0, ry=0.0, gamepad_mode="dual_rc")
+        self.assertAlmostEqual(l, 1.0)
+        self.assertAlmostEqual(r, 1.0)
+        # Right stick pushed right (+X) -> clockwise turn (left wheel forward, right wheel reverse)
+        l, r = compute_gamepad_tracks(lx=0.0, ly=0.0, rx=1.0, ry=0.0, gamepad_mode="dual_rc")
+        self.assertGreater(l, 0.0)
+        self.assertLess(r, 0.0)
+        # Left stick X ignored in dual_rc
+        l, r = compute_gamepad_tracks(lx=1.0, ly=0.0, rx=0.0, ry=0.0, gamepad_mode="dual_rc")
+        self.assertEqual((l, r), (0.0, 0.0))
+
+        # 2. Single Right Stick (Type 2): Right Y = throttle, Right X = steer
+        l, r = compute_gamepad_tracks(lx=0.9, ly=0.9, rx=0.0, ry=1.0, gamepad_mode="right_stick")
+        self.assertAlmostEqual(l, 1.0)
+        self.assertAlmostEqual(r, 1.0)
+        l, r = compute_gamepad_tracks(lx=0.0, ly=0.0, rx=-1.0, ry=0.0, gamepad_mode="right_stick")
+        self.assertLess(l, 0.0)
+        self.assertGreater(r, 0.0)
+
+        # 3. Tank-Drive (Type 3): Left Y = left tracks, Right Y = right tracks
+        l, r = compute_gamepad_tracks(lx=0.0, ly=0.8, rx=0.0, ry=-0.6, gamepad_mode="tank")
+        self.assertAlmostEqual(l, 0.8)
+        self.assertAlmostEqual(r, -0.6)
+
+        # 4. Deadzone zeros tiny stick drift
+        self.assertEqual(compute_gamepad_tracks(0.05, 0.08, -0.09, 0.10, "dual_rc"), (0.0, 0.0))
+
+        # 5. Xbox vs PlayStation auto-detection & glyph labels
+        self.assertEqual(detect_controller_family("Sony DualSense Wireless Controller"), "playstation")
+        self.assertEqual(detect_controller_family("Wireless Controller"), "playstation")
+        self.assertEqual(detect_controller_family("Xbox Wireless Controller"), "xbox")
+        self.assertEqual(PROMPT_GLYPHS["xbox"]["reset"], "X")
+        self.assertEqual(PROMPT_GLYPHS["playstation"]["reset"], "Square")
+        self.assertEqual(PROMPT_GLYPHS["xbox"]["repair"], "Y")
+        self.assertEqual(PROMPT_GLYPHS["playstation"]["repair"], "Triangle")
+        self.assertEqual(PROMPT_GLYPHS["xbox"]["back"], "B")
+        self.assertEqual(PROMPT_GLYPHS["playstation"]["back"], "Circle")
+        self.assertEqual(PROMPT_GLYPHS["xbox"]["confirm"], "A")
+        self.assertEqual(PROMPT_GLYPHS["playstation"]["confirm"], "Cross")
+        self.assertEqual(PROMPT_GLYPHS["playstation"]["pause"], "Options")
+
+
+if __name__ == "__main__":
+    unittest.main()

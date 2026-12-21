@@ -1,0 +1,1183 @@
+"""DirectGUI overlays: Main Menu, Interactive 3D Bot Garage, Dimensions, Pause Menu & Telemetry HUD."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional
+
+from direct.gui.DirectGui import (
+    DGG,
+    DirectButton,
+    DirectEntry,
+    DirectFrame,
+    DirectLabel,
+    DirectSlider,
+    DirectWaitBar,
+)
+from panda3d.core import TextNode
+
+from .ai import AI_DIFFICULTIES, AI_PLAYSTYLES
+from .bot_config import (
+    BRACKET_LABELS,
+    BRACKET_SHAPES,
+    COLOR_PALETTE,
+    GAMEPAD_MODE_LABELS,
+    GAMEPAD_MODES,
+    BotConfig,
+    load_all_presets,
+    save_bot_preset,
+)
+from .constants import DEADLOCK_LIMIT_SEC, MAX_REPAIR_TIMEOUT_SEC, TEAM_A, TEAM_B
+from .controls import PROMPT_GLYPHS
+from .physics import RoboSoccerPhysics
+from .referee import MatchReferee
+
+COL_BG = (0.07, 0.09, 0.13, 0.88)
+COL_PANEL = (0.11, 0.14, 0.20, 0.94)
+COL_BTN = (0.18, 0.26, 0.38, 0.96)
+COL_BTN_ACCENT = (0.12, 0.56, 0.34, 0.98)
+COL_BTN_WARN = (0.72, 0.22, 0.18, 0.96)
+COL_FOCUS = (0.86, 0.58, 0.12, 1.0)
+COL_TEXT = (0.95, 0.97, 1.0, 1.0)
+COL_MUTED = (0.70, 0.76, 0.84, 1.0)
+COL_GOLD = (0.98, 0.82, 0.24, 1.0)
+COL_TEAM_A = (0.26, 0.58, 1.0, 1.0)
+COL_TEAM_B = (0.24, 0.84, 0.46, 1.0)
+
+
+@dataclass
+class NavItem:
+    """One focusable button or slider controllable by D-Pad / Left Stick + A/Cross."""
+
+    widget: object
+    kind: str  # "button" | "slider"
+    normal_color: tuple
+    on_confirm: Optional[Callable] = None
+    on_left: Optional[Callable] = None
+    on_right: Optional[Callable] = None
+    label_widget: Optional[object] = None
+
+
+class MenuNavigator:
+    """Manages D-Pad / Left-Stick focus, visual highlight, and slider stepping across any active UI."""
+
+    def __init__(self) -> None:
+        self.items: List[NavItem] = []
+        self.index: int = 0
+
+    def clear(self) -> None:
+        self.items = []
+        self.index = 0
+
+    def set_items(self, items: List[NavItem], default_index: int = 0) -> None:
+        self.items = items
+        self.index = max(0, min(len(items) - 1, default_index)) if items else 0
+        self._apply_highlight()
+
+    def move(self, delta: int) -> None:
+        if not self.items:
+            return
+        self._restore(self.index)
+        self.index = (self.index + delta) % len(self.items)
+        self._apply_highlight()
+
+    def handle_action(self, action: str) -> bool:
+        if not self.items:
+            return False
+        if action == "nav_up":
+            self.move(-1)
+            return True
+        if action == "nav_down":
+            self.move(1)
+            return True
+        item = self.items[self.index]
+        if action == "nav_left":
+            if item.on_left is not None:
+                item.on_left()
+                return True
+            return False
+        if action == "nav_right":
+            if item.on_right is not None:
+                item.on_right()
+                return True
+            return False
+        if action == "confirm":
+            if item.on_confirm is not None:
+                item.on_confirm()
+                return True
+        return False
+
+    def _restore(self, idx: int) -> None:
+        if not (0 <= idx < len(self.items)):
+            return
+        it = self.items[idx]
+        try:
+            if it.kind == "button":
+                it.widget["frameColor"] = it.normal_color
+            else:
+                it.widget["frameColor"] = (0.22, 0.27, 0.36, 1.0)
+                it.widget["thumb_frameColor"] = it.normal_color
+                if it.label_widget is not None:
+                    it.label_widget["text_fg"] = COL_MUTED
+        except Exception:
+            pass
+
+    def _apply_highlight(self) -> None:
+        for i in range(len(self.items)):
+            self._restore(i)
+        if not (0 <= self.index < len(self.items)):
+            return
+        it = self.items[self.index]
+        try:
+            if it.kind == "button":
+                it.widget["frameColor"] = COL_FOCUS
+            else:
+                it.widget["frameColor"] = (0.42, 0.36, 0.16, 1.0)
+                it.widget["thumb_frameColor"] = COL_GOLD
+                if it.label_widget is not None:
+                    it.label_widget["text_fg"] = COL_GOLD
+        except Exception:
+            pass
+
+
+def _btn(parent, text, pos, command, scale=0.052, width=10.5, color=COL_BTN, extra_args=None):
+    return DirectButton(
+        parent=parent,
+        text=text,
+        text_fg=COL_TEXT,
+        text_scale=1.0,
+        text_pos=(0, -0.25),
+        frameColor=color,
+        frameSize=(-width * 0.5, width * 0.5, -0.72, 0.72),
+        relief=DGG.FLAT,
+        scale=scale,
+        pos=pos,
+        command=command,
+        extraArgs=extra_args or [],
+    )
+
+
+def _lbl(parent, text, pos, scale=0.048, fg=COL_TEXT, align=TextNode.ACenter):
+    return DirectLabel(
+        parent=parent,
+        text=text,
+        text_fg=fg,
+        text_align=align,
+        frameColor=(0, 0, 0, 0),
+        scale=scale,
+        pos=pos,
+    )
+
+
+class GameUI:
+    """All 2D menus, interactive Bot Garage, Dimensions window, Pause overlay, and live HUD."""
+
+    def __init__(self, base, callbacks: Dict[str, Callable]) -> None:
+        self.base = base
+        self.cb = callbacks
+        self.nav = MenuNavigator()
+
+        self.menu_root: Optional[DirectFrame] = None
+        self.garage_root: Optional[DirectFrame] = None
+        self.dims_root: Optional[DirectFrame] = None
+        self.hud_root: Optional[DirectFrame] = None
+        self.pause_root: Optional[DirectFrame] = None
+        self.halftime_root: Optional[DirectFrame] = None
+        self.repair_root: Optional[DirectFrame] = None
+        self.summary_root: Optional[DirectFrame] = None
+
+        # Match setup state
+        self.game_mode: str = "vs_ai"            # "vs_ai" | "local_2p" | "freeplay"
+        self.ai_difficulty: str = "Competitor"
+        self.ai_playstyle: str = "U-Cradle Striker"
+        self.enable_warmup: bool = False
+        self.enable_replay: bool = True
+        self.prompt_mode: str = "auto"           # "auto" | "xbox" | "playstation"
+
+        # Garage editing state
+        self.garage_team: int = TEAM_A
+        self.garage_return_to: str = "menu"      # "menu" | "halftime"
+        self.garage_cfg: BotConfig = BotConfig()
+        self.presets: List[BotConfig] = load_all_presets()
+        self.preset_idx: int = 0
+        self._garage_widgets: Dict[str, object] = {}
+        self._dims_widgets: Dict[str, object] = {}
+        self._pause_widgets: Dict[str, object] = {}
+        self._suppress_slider_cb: bool = False
+        self._preview_view_lbl: Optional[DirectLabel] = None
+
+        # HUD widget refs
+        self._hud: Dict[str, object] = {}
+        self._halftime_widgets: Dict[str, object] = {}
+        self._repair_widgets: Dict[str, object] = {}
+
+    def _glyphs(self) -> Dict[str, str]:
+        if "get_prompt_glyphs" in self.cb:
+            return self.cb["get_prompt_glyphs"]()
+        return PROMPT_GLYPHS["xbox"]
+
+    def _is_pad_active(self) -> bool:
+        if "is_gamepad_active" in self.cb:
+            return bool(self.cb["is_gamepad_active"]())
+        return False
+
+    def refresh_prompt_hints(self) -> None:
+        """Update menu/garage/pause control footers immediately when active input device switches."""
+        g = self._glyphs()
+        pad = self._is_pad_active()
+
+        if self.menu_root is not None and hasattr(self, "_menu_footer") and self._menu_footer is not None:
+            if pad:
+                self._menu_footer["text"] = (
+                    f"[{g['nav']}] Navigate  |  [{g['confirm']}] Select  |  [{g['pause']}] Quick Start\n"
+                    f"In Match: [{g['reset']}] Reset  |  [{g['repair']}] Repair  |  [{g['camera']}] Cam  |  [{g['mute']}] Mute"
+                )
+            else:
+                self._menu_footer["text"] = (
+                    "P1: WASD (RC) or Q/A+E/D (Tank)  |  P2: Arrows or U/J+O/L\n"
+                    "[C] Camera  |  [R] P1 Reset  |  [T] P1 Repair  |  [M] Mute  |  [Esc] Pause"
+                )
+
+        if self.pause_root is not None and "footer" in self._pause_widgets:
+            if pad:
+                self._pause_widgets["footer"]["text"] = (
+                    f"[{g['nav']}] Move  |  [{g['confirm']}] Select  |  [{g['back']} / {g['pause']}] Resume"
+                )
+            else:
+                self._pause_widgets["footer"]["text"] = "Click an option or press [Esc] to Resume"
+
+        if (self.garage_root is not None or self.dims_root is not None) and self._preview_view_lbl is not None:
+            cur_mode = getattr(self, "_preview_view_caption", "3/4 SPIN")
+            if pad:
+                self._preview_view_lbl["text"] = f"PREVIEW VIEW: {cur_mode}  ([{g['camera']}] View | [{g['back']}] Back)"
+            else:
+                self._preview_view_lbl["text"] = f"PREVIEW VIEW: {cur_mode}  (Auto-focuses on slider change)"
+
+    def hide_all(self) -> None:
+        self.nav.clear()
+        for attr in (
+            "menu_root",
+            "garage_root",
+            "dims_root",
+            "hud_root",
+            "pause_root",
+            "halftime_root",
+            "repair_root",
+            "summary_root",
+        ):
+            frame = getattr(self, attr)
+            if frame is not None:
+                frame.destroy()
+                setattr(self, attr, None)
+
+    # ------------------------------------------------------------------
+    # MAIN MENU
+    # ------------------------------------------------------------------
+    def show_main_menu(self, cfg_a: BotConfig, cfg_b: BotConfig) -> None:
+        self.hide_all()
+        root = DirectFrame(parent=self.base.aspect2d, frameColor=(0, 0, 0, 0))
+        self.menu_root = root
+        g = self._glyphs()
+
+        panel = DirectFrame(
+            parent=root,
+            frameColor=COL_BG,
+            frameSize=(-0.82, 0.82, -0.92, 0.92),
+            pos=(-0.48, 0, 0.0),
+        )
+        _lbl(panel, "ROBO SOCCER 3D", (0, 0, 0.80), scale=0.078, fg=COL_GOLD)
+        _lbl(panel, "COMPETITION BOT SIMULATOR", (0, 0, 0.71), scale=0.040, fg=COL_MUTED)
+
+        mode_labels = {"vs_ai": "1P vs AI", "local_2p": "Local 2P (Same PC)", "freeplay": "Practice / Freeplay"}
+        _lbl(panel, "MATCH MODE", (-0.72, 0, 0.60), scale=0.034, fg=COL_MUTED, align=TextNode.ALeft)
+        self._mode_btn = _btn(panel, f"<  {mode_labels[self.game_mode]}  >", (0.0, 0, 0.51), self._cycle_mode, scale=0.044, width=28.0)
+
+        _lbl(panel, "AI OPPONENT", (-0.72, 0, 0.40), scale=0.034, fg=COL_MUTED, align=TextNode.ALeft)
+        self._diff_btn = _btn(panel, f"Tier: {self.ai_difficulty}", (-0.37, 0, 0.31), self._cycle_diff, scale=0.039, width=17.0)
+        self._style_btn = _btn(panel, f"Style: {self.ai_playstyle}", (0.28, 0, 0.31), self._cycle_style, scale=0.036, width=22.5)
+
+        self._warmup_btn = _btn(panel, f"3-Min Warm-Up: {'ON' if self.enable_warmup else 'OFF'}", (-0.37, 0, 0.19), self._toggle_warmup, scale=0.036, width=18.5)
+        self._replay_btn = _btn(panel, f"Slow-Mo Replay: {'ON' if self.enable_replay else 'OFF'}", (0.35, 0, 0.19), self._toggle_replay, scale=0.036, width=19.0)
+
+        p_lbl = {"auto": f"Auto ({g['label']})", "xbox": "Xbox", "playstation": "PlayStation"}[self.prompt_mode]
+        self._prompt_btn = _btn(
+            panel,
+            f"Controller Prompts: {p_lbl}",
+            (0.0, 0, 0.08),
+            self._cycle_prompt_mode,
+            scale=0.036,
+            width=36.0,
+        )
+
+        _lbl(panel, "COMPETING BOTS (25x25x20cm | <=3kg | 12-24V)", (0, 0, -0.04), scale=0.031, fg=COL_GOLD)
+        col_a = (0.14, 0.28, 0.56, 0.95)
+        col_b = (0.12, 0.42, 0.24, 0.95)
+        btn_ga = _btn(
+            panel,
+            f"TEAM A GARAGE: {cfg_a.name} ({cfg_a.voltage_v:.0f}V, {cfg_a.weight_kg:.1f}kg)",
+            (0.0, 0, -0.14),
+            self.cb["open_garage"],
+            extra_args=[TEAM_A, "menu"],
+            scale=0.036,
+            width=38.0,
+            color=col_a,
+        )
+        btn_gb = _btn(
+            panel,
+            f"TEAM B GARAGE: {cfg_b.name} ({cfg_b.voltage_v:.0f}V, {cfg_b.weight_kg:.1f}kg)",
+            (0.0, 0, -0.25),
+            self.cb["open_garage"],
+            extra_args=[TEAM_B, "menu"],
+            scale=0.036,
+            width=38.0,
+            color=col_b,
+        )
+
+        btn_start = _btn(panel, "START MATCH", (0.0, 0, -0.43), self.cb["start_match"], scale=0.060, width=19.5, color=COL_BTN_ACCENT)
+        btn_quit = _btn(panel, "QUIT", (0.0, 0, -0.58), self.cb["quit"], scale=0.042, width=14.0, color=COL_BTN_WARN)
+
+        self._menu_footer = _lbl(panel, "", (0.0, 0, -0.75), scale=0.029, fg=COL_MUTED)
+        self.refresh_prompt_hints()
+
+        self.nav.set_items(
+            [
+                NavItem(self._mode_btn, "button", COL_BTN, self._cycle_mode, lambda: self._cycle_mode(-1), lambda: self._cycle_mode(1)),
+                NavItem(self._diff_btn, "button", COL_BTN, self._cycle_diff, lambda: self._cycle_diff(-1), lambda: self._cycle_diff(1)),
+                NavItem(self._style_btn, "button", COL_BTN, self._cycle_style, lambda: self._cycle_style(-1), lambda: self._cycle_style(1)),
+                NavItem(self._warmup_btn, "button", COL_BTN, self._toggle_warmup, self._toggle_warmup, self._toggle_warmup),
+                NavItem(self._replay_btn, "button", COL_BTN, self._toggle_replay, self._toggle_replay, self._toggle_replay),
+                NavItem(self._prompt_btn, "button", COL_BTN, self._cycle_prompt_mode, lambda: self._cycle_prompt_mode(-1), lambda: self._cycle_prompt_mode(1)),
+                NavItem(btn_ga, "button", col_a, lambda: self.cb["open_garage"](TEAM_A, "menu")),
+                NavItem(btn_gb, "button", col_b, lambda: self.cb["open_garage"](TEAM_B, "menu")),
+                NavItem(btn_start, "button", COL_BTN_ACCENT, self.cb["start_match"]),
+                NavItem(btn_quit, "button", COL_BTN_WARN, self.cb["quit"]),
+            ],
+            default_index=8,  # Focus START MATCH by default!
+        )
+
+    def _cycle_mode(self, step: int = 1) -> None:
+        order = ["vs_ai", "local_2p", "freeplay"]
+        self.game_mode = order[(order.index(self.game_mode) + step) % len(order)]
+        labels = {"vs_ai": "1P vs AI", "local_2p": "Local 2P (Same PC)", "freeplay": "Practice / Freeplay"}
+        self._mode_btn["text"] = f"<  {labels[self.game_mode]}  >"
+
+    def _cycle_diff(self, step: int = 1) -> None:
+        idx = (AI_DIFFICULTIES.index(self.ai_difficulty) + step) % len(AI_DIFFICULTIES)
+        self.ai_difficulty = AI_DIFFICULTIES[idx]
+        self._diff_btn["text"] = f"Tier: {self.ai_difficulty}"
+
+    def _cycle_style(self, step: int = 1) -> None:
+        idx = (AI_PLAYSTYLES.index(self.ai_playstyle) + step) % len(AI_PLAYSTYLES)
+        self.ai_playstyle = AI_PLAYSTYLES[idx]
+        self._style_btn["text"] = f"Style: {self.ai_playstyle}"
+
+    def _toggle_warmup(self) -> None:
+        self.enable_warmup = not self.enable_warmup
+        self._warmup_btn["text"] = f"3-Min Warm-Up: {'ON' if self.enable_warmup else 'OFF'}"
+
+    def _toggle_replay(self) -> None:
+        self.enable_replay = not self.enable_replay
+        self._replay_btn["text"] = f"Slow-Mo Replay: {'ON' if self.enable_replay else 'OFF'}"
+
+    def _cycle_prompt_mode(self, step: int = 1) -> None:
+        order = ["auto", "xbox", "playstation"]
+        self.prompt_mode = order[(order.index(self.prompt_mode) + step) % len(order)]
+        if "set_prompt_mode" in self.cb:
+            self.cb["set_prompt_mode"](self.prompt_mode)
+        g = self._glyphs()
+        p_lbl = {"auto": f"Auto ({g['label']})", "xbox": "Xbox", "playstation": "PlayStation"}[self.prompt_mode]
+        self._prompt_btn["text"] = f"Controller Prompts: {p_lbl}"
+        self.refresh_prompt_hints()
+
+    # ------------------------------------------------------------------
+    # INTERACTIVE 3D BOT GARAGE
+    # ------------------------------------------------------------------
+    def show_garage(self, team: int, current_cfg: BotConfig, return_to: str = "menu") -> None:
+        self.hide_all()
+        self.garage_team = team
+        self.garage_return_to = return_to
+        self.garage_cfg = BotConfig.from_dict(current_cfg.to_dict())
+        self.presets = load_all_presets()
+        self.preset_idx = 0
+        self._garage_widgets.clear()
+
+        root = DirectFrame(parent=self.base.aspect2d, frameColor=(0, 0, 0, 0))
+        self.garage_root = root
+
+        panel = DirectFrame(
+            parent=root,
+            frameColor=COL_BG,
+            frameSize=(-0.82, 0.82, -0.95, 0.95),
+            pos=(-0.86, 0, 0.0),
+        )
+        panel.setScale(0.92, 1.0, 1.0)
+        t_name = "TEAM A" if team == TEAM_A else "TEAM B"
+        t_col = COL_TEAM_A if team == TEAM_A else COL_TEAM_B
+        _lbl(panel, f"{t_name} — BOT GARAGE & INSPECTION", (0, 0, 0.86), scale=0.052, fg=t_col)
+
+        _lbl(panel, "Load JSON Preset:", (-0.78, 0, 0.76), scale=0.032, fg=COL_MUTED, align=TextNode.ALeft)
+        preset_btn = _btn(panel, f"< {self.garage_cfg.name} >", (0.18, 0, 0.77), self._cycle_preset, scale=0.034, width=27.0)
+        self._garage_widgets["preset_btn"] = preset_btn
+
+        _lbl(panel, "Bot Name:", (-0.78, 0, 0.66), scale=0.032, fg=COL_MUTED, align=TextNode.ALeft)
+        name_entry = DirectEntry(
+            parent=panel,
+            initialText=self.garage_cfg.name,
+            scale=0.038,
+            pos=(-0.34, 0, 0.65),
+            width=15,
+            numLines=1,
+            frameColor=(0.16, 0.20, 0.28, 1.0),
+            text_fg=COL_TEXT,
+            focus=0,
+        )
+        self._garage_widgets["name_entry"] = name_entry
+        save_btn = _btn(panel, "SAVE JSON", (0.57, 0, 0.66), self._save_current_preset, scale=0.033, width=10.5, color=COL_BTN_ACCENT)
+
+        bracket_btn = _btn(panel, f"Bracket: {BRACKET_LABELS[self.garage_cfg.bracket_shape]}", (-0.32, 0, 0.54), self._cycle_bracket, scale=0.035, width=24.5)
+        color_btn = _btn(panel, f"Paint: {self.garage_cfg.color_name}", (0.42, 0, 0.54), self._cycle_color, scale=0.034, width=18.0)
+        gp_btn = _btn(
+            panel,
+            f"Gamepad: {GAMEPAD_MODE_LABELS[self.garage_cfg.gamepad_mode]}",
+            (0.0, 0, 0.43),
+            self._cycle_gamepad_mode,
+            scale=0.034,
+            width=40.0,
+        )
+        ctrl_btn = _btn(
+            panel,
+            f"Keyboard: {'RC Throttle+Steer' if self.garage_cfg.control_mode == 'rc' else 'Tank-Drive (Dual Track)'}",
+            (0.0, 0, 0.33),
+            self._toggle_ctrl_mode,
+            scale=0.034,
+            width=40.0,
+        )
+        self._garage_widgets["bracket_btn"] = bracket_btn
+        self._garage_widgets["color_btn"] = color_btn
+        self._garage_widgets["gp_btn"] = gp_btn
+        self._garage_widgets["ctrl_btn"] = ctrl_btn
+
+        nav_items: List[NavItem] = [
+            NavItem(preset_btn, "button", COL_BTN, self._cycle_preset, lambda: self._cycle_preset(-1), lambda: self._cycle_preset(1)),
+            NavItem(save_btn, "button", COL_BTN_ACCENT, self._save_current_preset),
+            NavItem(bracket_btn, "button", COL_BTN, self._cycle_bracket, lambda: self._cycle_bracket(-1), lambda: self._cycle_bracket(1)),
+            NavItem(color_btn, "button", COL_BTN, self._cycle_color, lambda: self._cycle_color(-1), lambda: self._cycle_color(1)),
+            NavItem(gp_btn, "button", COL_BTN, self._cycle_gamepad_mode, lambda: self._cycle_gamepad_mode(-1), lambda: self._cycle_gamepad_mode(1)),
+            NavItem(ctrl_btn, "button", COL_BTN, self._toggle_ctrl_mode, self._toggle_ctrl_mode, self._toggle_ctrl_mode),
+        ]
+
+        sliders = [
+            ("bracket_height_cm", "Wedge / Bracket Height (2.5-14cm)", 2.5, 14.0, 0.3, 0.21, "{:.1f} cm"),
+            ("pocket_depth_cm", "Inward Ball Pocket Depth (0-6cm)", 0.0, 6.0, 0.2, 0.10, "{:.1f} cm"),
+            ("weight_kg", "Total Weight (<=3.0kg)", 1.2, 3.0, 0.05, -0.01, "{:.2f} kg"),
+            ("voltage_v", "Motor Voltage (12-24V)", 12.0, 24.0, 0.5, -0.12, "{:.1f} V"),
+            ("tire_grip", "Tire Rubber Grip", 0.50, 1.00, 0.02, -0.23, "{:.0%}"),
+        ]
+        self._suppress_slider_cb = True
+        for field_name, label, vmin, vmax, step, ypos, fmt in sliders:
+            val = getattr(self.garage_cfg, field_name)
+            title_lbl = _lbl(panel, label, (-0.78, 0, ypos + 0.028), scale=0.030, fg=COL_MUTED, align=TextNode.ALeft)
+            val_lbl = _lbl(panel, fmt.format(val), (0.76, 0, ypos + 0.028), scale=0.032, fg=COL_GOLD, align=TextNode.ARight)
+            sl = DirectSlider(
+                parent=panel,
+                range=(vmin, vmax),
+                value=val,
+                pageSize=(vmax - vmin) * 0.1,
+                scale=0.58,
+                pos=(0.0, 0, ypos - 0.012),
+                frameColor=(0.22, 0.27, 0.36, 1.0),
+                thumb_frameColor=t_col,
+                command=self._on_garage_slider,
+                extraArgs=[field_name, fmt],
+            )
+            self._garage_widgets[f"sl_{field_name}"] = sl
+            self._garage_widgets[f"vl_{field_name}"] = val_lbl
+            nav_items.append(
+                NavItem(
+                    sl,
+                    "slider",
+                    t_col,
+                    on_left=lambda fn=field_name, st=step, fm=fmt: self._nudge_garage_slider(fn, -st, fm),
+                    on_right=lambda fn=field_name, st=step, fm=fmt: self._nudge_garage_slider(fn, st, fm),
+                    label_widget=title_lbl,
+                )
+            )
+        self._suppress_slider_cb = False
+
+        dims_col = (0.24, 0.34, 0.56, 0.98)
+        dims_btn = _btn(panel, "CUSTOMIZE ALL HEIGHTS & LENGTHS >", (0.0, 0, -0.36), self.show_dimensions_window, scale=0.038, width=35.0, color=dims_col)
+
+        self._garage_widgets["compliance_lbl"] = _lbl(panel, "", (0.0, 0, -0.48), scale=0.032, fg=(0.3, 0.98, 0.5, 1.0))
+        self._garage_widgets["specs_lbl"] = _lbl(panel, "", (0.0, 0, -0.60), scale=0.031, fg=COL_TEXT)
+        self._garage_widgets["save_status"] = _lbl(panel, "", (0.0, 0, -0.71), scale=0.030, fg=COL_GOLD)
+
+        apply_btn = _btn(panel, "APPLY & RETURN", (0.0, 0, -0.84), self._apply_garage, scale=0.048, width=19.5, color=COL_BTN_ACCENT)
+        nav_items.append(NavItem(dims_btn, "button", dims_col, self.show_dimensions_window))
+        nav_items.append(NavItem(apply_btn, "button", COL_BTN_ACCENT, self._apply_garage))
+
+        self.nav.set_items(nav_items, default_index=0)
+        self._attach_preview_view_bar(root)
+        self._refresh_garage_readout()
+
+    def _nudge_garage_slider(self, field_name: str, delta: float, fmt: str) -> None:
+        sl = self._garage_widgets.get(f"sl_{field_name}")
+        if sl is None:
+            return
+        rmin, rmax = sl["range"]
+        nv = max(rmin, min(rmax, float(getattr(self.garage_cfg, field_name)) + delta))
+        self._suppress_slider_cb = True
+        sl["value"] = nv
+        self._suppress_slider_cb = False
+        self._on_garage_slider(field_name, fmt)
+
+    def _attach_preview_view_bar(self, root: DirectFrame) -> None:
+        self._preview_view_caption = "3/4 SPIN"
+        bar = DirectFrame(
+            parent=root,
+            frameColor=(0.07, 0.09, 0.13, 0.84),
+            frameSize=(-0.64, 0.64, -0.105, 0.105),
+            pos=(0.66, 0, -0.82),
+        )
+        self._preview_view_lbl = _lbl(bar, "", (0, 0, 0.052), scale=0.028, fg=COL_GOLD)
+        self.refresh_prompt_hints()
+        buttons = [
+            ("FRONT", "front", -0.45),
+            ("SIDE", "side", -0.15),
+            ("TOP", "top", 0.15),
+            ("3/4 SPIN", "spin", 0.45),
+        ]
+        for label, mode, xpos in buttons:
+            _btn(
+                bar,
+                label,
+                (xpos, 0, -0.035),
+                self._select_preview_view,
+                extra_args=[mode, label],
+                scale=0.036,
+                width=7.4,
+                color=COL_BTN,
+            )
+
+    def _select_preview_view(self, mode: str, label: str) -> None:
+        self._preview_view_caption = label
+        self.refresh_prompt_hints()
+        if "set_garage_view" in self.cb:
+            self.cb["set_garage_view"](mode)
+
+    def _auto_focus_for_field(self, field_name: str) -> None:
+        mapping = {
+            "bracket_height_cm": ("front", "FRONT VIEW (Wedge / Bracket Height)"),
+            "bracket_clearance_cm": ("front", "FRONT VIEW (Bracket Ground Clearance)"),
+            "bracket_length_cm": ("front", "FRONT VIEW (Bracket Width / Span)"),
+            "pocket_depth_cm": ("front", "FRONT VIEW (Inward Ball Pocket)"),
+            "chassis_length_cm": ("side", "SIDE VIEW (Chassis Length)"),
+            "chassis_height_cm": ("side", "SIDE VIEW (Chassis Height)"),
+            "wheel_diameter_cm": ("side", "SIDE VIEW (Wheel Diameter)"),
+            "bracket_depth_cm": ("side", "SIDE VIEW (Bracket Forward Depth)"),
+            "chassis_width_cm": ("top", "TOP VIEW (Chassis Width)"),
+            "bracket_angle_deg": ("top", "TOP VIEW (Bracket Angle Theta)"),
+        }
+        if field_name in mapping:
+            mode, caption = mapping[field_name]
+            self._select_preview_view(mode, caption)
+
+    def _on_garage_slider(self, field_name: str, fmt: str) -> None:
+        if self._suppress_slider_cb:
+            return
+        sl = self._garage_widgets.get(f"sl_{field_name}")
+        vl = self._garage_widgets.get(f"vl_{field_name}")
+        if sl is None or vl is None:
+            return
+        val = float(sl["value"])
+        setattr(self.garage_cfg, field_name, val)
+        self.garage_cfg = self.garage_cfg.clamped()
+        vl["text"] = fmt.format(getattr(self.garage_cfg, field_name))
+        self._auto_focus_for_field(field_name)
+        self._refresh_garage_readout()
+
+    def _cycle_preset(self, step: int = 1) -> None:
+        if not self.presets:
+            return
+        self.preset_idx = (self.preset_idx + step) % len(self.presets)
+        p = self.presets[self.preset_idx]
+        ctrl_keep = self.garage_cfg.control_mode
+        gp_keep = self.garage_cfg.gamepad_mode
+        self.garage_cfg = BotConfig.from_dict(p.to_dict())
+        self.garage_cfg.control_mode = ctrl_keep
+        self.garage_cfg.gamepad_mode = gp_keep
+        self._sync_garage_controls()
+        self._refresh_garage_readout()
+
+    def _cycle_bracket(self, step: int = 1) -> None:
+        i = (BRACKET_SHAPES.index(self.garage_cfg.bracket_shape) + step) % len(BRACKET_SHAPES)
+        self.garage_cfg.bracket_shape = BRACKET_SHAPES[i]
+        self.garage_cfg = self.garage_cfg.clamped()
+        self._garage_widgets["bracket_btn"]["text"] = f"Bracket: {BRACKET_LABELS[self.garage_cfg.bracket_shape]}"
+        self._refresh_garage_readout()
+
+    def _cycle_color(self, step: int = 1) -> None:
+        names = list(COLOR_PALETTE.keys())
+        cur = names.index(self.garage_cfg.color_name) if self.garage_cfg.color_name in names else 0
+        self.garage_cfg.color_name = names[(cur + step) % len(names)]
+        self._garage_widgets["color_btn"]["text"] = f"Paint: {self.garage_cfg.color_name}"
+        self._refresh_garage_readout()
+
+    def _cycle_gamepad_mode(self, step: int = 1) -> None:
+        i = (GAMEPAD_MODES.index(self.garage_cfg.gamepad_mode) + step) % len(GAMEPAD_MODES)
+        self.garage_cfg.gamepad_mode = GAMEPAD_MODES[i]
+        self._garage_widgets["gp_btn"]["text"] = f"Gamepad: {GAMEPAD_MODE_LABELS[self.garage_cfg.gamepad_mode]}"
+
+    def _toggle_ctrl_mode(self) -> None:
+        self.garage_cfg.control_mode = "tank" if self.garage_cfg.control_mode == "rc" else "rc"
+        lbl = "RC Throttle+Steer" if self.garage_cfg.control_mode == "rc" else "Tank-Drive (Dual Track)"
+        self._garage_widgets["ctrl_btn"]["text"] = f"Keyboard: {lbl}"
+
+    def _sync_garage_controls(self) -> None:
+        self._suppress_slider_cb = True
+        self._garage_widgets["preset_btn"]["text"] = f"< {self.garage_cfg.name} >"
+        self._garage_widgets["name_entry"].enterText(self.garage_cfg.name)
+        self._garage_widgets["bracket_btn"]["text"] = f"Bracket: {BRACKET_LABELS[self.garage_cfg.bracket_shape]}"
+        self._garage_widgets["color_btn"]["text"] = f"Paint: {self.garage_cfg.color_name}"
+        self._garage_widgets["gp_btn"]["text"] = f"Gamepad: {GAMEPAD_MODE_LABELS[self.garage_cfg.gamepad_mode]}"
+        fmts = {
+            "bracket_height_cm": "{:.1f} cm",
+            "pocket_depth_cm": "{:.1f} cm",
+            "weight_kg": "{:.2f} kg",
+            "voltage_v": "{:.1f} V",
+            "tire_grip": "{:.0%}",
+        }
+        for k, fmt in fmts.items():
+            if f"sl_{k}" in self._garage_widgets:
+                v = getattr(self.garage_cfg, k)
+                self._garage_widgets[f"sl_{k}"]["value"] = v
+                self._garage_widgets[f"vl_{k}"]["text"] = fmt.format(v)
+        self._suppress_slider_cb = False
+
+    def _refresh_garage_readout(self) -> None:
+        ok, errs = self.garage_cfg.validate()
+        perf = self.garage_cfg.derived_performance()
+        tot_len = self.garage_cfg.total_length_cm()
+        eff_h = self.garage_cfg.effective_height_cm()
+        if ok:
+            self._garage_widgets["compliance_lbl"]["text"] = (
+                f"RULEBOOK COMPLIANT  ({tot_len:.1f}x{self.garage_cfg.chassis_width_cm:.1f}x"
+                f"{eff_h:.1f} cm | Theta={self.garage_cfg.bracket_angle_deg:.0f} deg)"
+            )
+            self._garage_widgets["compliance_lbl"]["text_fg"] = (0.30, 0.98, 0.50, 1.0)
+        else:
+            self._garage_widgets["compliance_lbl"]["text"] = f"VIOLATION: {errs[0]}"
+            self._garage_widgets["compliance_lbl"]["text_fg"] = (1.0, 0.30, 0.25, 1.0)
+
+        batt_mins = (1.0 / (perf["battery_drain_rate"] * 0.65)) / 60.0
+        self._garage_widgets["specs_lbl"]["text"] = (
+            f"Top Speed: {perf['max_speed']:.2f} m/s   |   Push Force: {perf['drive_force']:.1f} N\n"
+            f"Armor Integrity: {perf['max_integrity']:.0f} HP   |   Est. Battery: ~{batt_mins:.1f} min"
+        )
+        self.cb["preview_garage_bot"](self.garage_cfg)
+
+    def _save_current_preset(self) -> None:
+        ne = self._garage_widgets.get("name_entry")
+        if ne is not None:
+            nm = ne.get().strip()
+            if nm:
+                self.garage_cfg.name = nm
+        fp = save_bot_preset(self.garage_cfg)
+        self.presets = load_all_presets()
+        self._garage_widgets["save_status"]["text"] = f"Saved preset to presets/{fp.name}"
+
+    def _apply_garage(self) -> None:
+        ne = self._garage_widgets.get("name_entry")
+        if ne is not None:
+            nm = ne.get().strip()
+            if nm:
+                self.garage_cfg.name = nm
+        self.cb["apply_garage"](self.garage_team, self.garage_cfg.clamped(), self.garage_return_to)
+
+    # ------------------------------------------------------------------
+    # DETAILED DIMENSIONS & GEOMETRY CUSTOMIZATION WINDOW
+    # ------------------------------------------------------------------
+    def show_dimensions_window(self) -> None:
+        if self.garage_root is not None:
+            ne = self._garage_widgets.get("name_entry")
+            if ne is not None:
+                nm = ne.get().strip()
+                if nm:
+                    self.garage_cfg.name = nm
+            self.garage_root.destroy()
+            self.garage_root = None
+
+        if self.dims_root is not None:
+            self.dims_root.destroy()
+            self.dims_root = None
+        self._dims_widgets.clear()
+
+        root = DirectFrame(parent=self.base.aspect2d, frameColor=(0, 0, 0, 0))
+        self.dims_root = root
+        t_col = COL_TEAM_A if self.garage_team == TEAM_A else COL_TEAM_B
+
+        panel = DirectFrame(
+            parent=root,
+            frameColor=COL_BG,
+            frameSize=(-0.82, 0.82, -0.95, 0.95),
+            pos=(-0.86, 0, 0.0),
+        )
+        panel.setScale(0.92, 1.0, 1.0)
+
+        _lbl(panel, "INDIVIDUAL DIMENSIONS & GEOMETRY", (0, 0, 0.86), scale=0.050, fg=t_col)
+        _lbl(
+            panel,
+            f"{self.garage_cfg.name}  ({BRACKET_LABELS[self.garage_cfg.bracket_shape]})  —  Max 25 x 25 x 20 cm",
+            (0, 0, 0.79),
+            scale=0.032,
+            fg=COL_MUTED,
+        )
+
+        dim_specs = [
+            ("chassis_length_cm", "Chassis Length", 12.0, 22.0, 0.3, "{:.1f} cm"),
+            ("chassis_width_cm", "Chassis Width", 14.0, 24.5, 0.3, "{:.1f} cm"),
+            ("chassis_height_cm", "Chassis Body Height", 6.5, 19.5, 0.3, "{:.1f} cm"),
+            ("wheel_diameter_cm", "Wheel Diameter", 4.5, 8.5, 0.2, "{:.1f} cm"),
+            ("bracket_length_cm", "Bracket Span / Width (<=20cm)", 6.0, 20.0, 0.3, "{:.1f} cm"),
+            ("bracket_depth_cm", "Bracket Forward Depth", 2.0, 9.5, 0.2, "{:.1f} cm"),
+            ("bracket_height_cm", "Wedge / Bracket Height", 2.5, 14.0, 0.3, "{:.1f} cm"),
+            ("bracket_clearance_cm", "Bracket Ground Clearance", 0.3, 4.0, 0.1, "{:.1f} cm"),
+            ("pocket_depth_cm", "Inward Ball Pocket Depth", 0.0, 6.0, 0.2, "{:.1f} cm"),
+            ("bracket_angle_deg", "Bracket Angle Theta (>=90 deg)", 90.0, 150.0, 2.0, "{:.0f} deg"),
+        ]
+
+        nav_items: List[NavItem] = []
+        self._suppress_slider_cb = True
+        y_start = 0.70
+        y_step = 0.124
+        for idx, (field_name, label, vmin, vmax, step, fmt) in enumerate(dim_specs):
+            ypos = y_start - idx * y_step
+            val = getattr(self.garage_cfg, field_name)
+            title_lbl = _lbl(panel, label, (-0.78, 0, ypos + 0.022), scale=0.029, fg=COL_MUTED, align=TextNode.ALeft)
+            val_lbl = _lbl(panel, fmt.format(val), (0.76, 0, ypos + 0.022), scale=0.031, fg=COL_GOLD, align=TextNode.ARight)
+            sl = DirectSlider(
+                parent=panel,
+                range=(vmin, vmax),
+                value=val,
+                pageSize=(vmax - vmin) * 0.1,
+                scale=0.58,
+                pos=(0.0, 0, ypos - 0.015),
+                frameColor=(0.22, 0.27, 0.36, 1.0),
+                thumb_frameColor=t_col,
+                command=self._on_dims_slider,
+                extraArgs=[field_name, fmt],
+            )
+            self._dims_widgets[f"sl_{field_name}"] = sl
+            self._dims_widgets[f"vl_{field_name}"] = val_lbl
+            nav_items.append(
+                NavItem(
+                    sl,
+                    "slider",
+                    t_col,
+                    on_left=lambda fn=field_name, st=step, fm=fmt: self._nudge_dims_slider(fn, -st, fm),
+                    on_right=lambda fn=field_name, st=step, fm=fmt: self._nudge_dims_slider(fn, st, fm),
+                    label_widget=title_lbl,
+                )
+            )
+        self._suppress_slider_cb = False
+
+        self._dims_widgets["box_lbl"] = _lbl(panel, "", (0.0, 0, -0.60), scale=0.032, fg=(0.3, 0.98, 0.5, 1.0))
+        self._dims_widgets["note_lbl"] = _lbl(panel, "", (0.0, 0, -0.70), scale=0.029, fg=COL_MUTED)
+
+        back_btn = _btn(panel, "< BACK TO GARAGE", (-0.34, 0, -0.84), self.close_dimensions_to_garage, scale=0.043, width=15.5, color=COL_BTN)
+        apply_btn = _btn(panel, "APPLY & RETURN", (0.35, 0, -0.84), self._apply_from_dims, scale=0.043, width=15.5, color=COL_BTN_ACCENT)
+        nav_items.append(NavItem(back_btn, "button", COL_BTN, self.close_dimensions_to_garage))
+        nav_items.append(NavItem(apply_btn, "button", COL_BTN_ACCENT, self._apply_from_dims))
+
+        self.nav.set_items(nav_items, default_index=6)  # Start focused on Wedge / Bracket Height!
+        self._attach_preview_view_bar(root)
+        self._refresh_dims_readout()
+
+    def _nudge_dims_slider(self, field_name: str, delta: float, fmt: str) -> None:
+        sl = self._dims_widgets.get(f"sl_{field_name}")
+        if sl is None:
+            return
+        rmin, rmax = sl["range"]
+        nv = round(max(rmin, min(rmax, float(getattr(self.garage_cfg, field_name)) + delta)), 1)
+        self._suppress_slider_cb = True
+        sl["value"] = nv
+        self._suppress_slider_cb = False
+        self._on_dims_slider(field_name, fmt)
+
+    def _on_dims_slider(self, field_name: str, fmt: str) -> None:
+        if self._suppress_slider_cb:
+            return
+        sl = self._dims_widgets.get(f"sl_{field_name}")
+        if sl is None:
+            return
+        new_val = round(float(sl["value"]), 1)
+        old_val = round(float(getattr(self.garage_cfg, field_name)), 1)
+        if abs(new_val - old_val) < 0.05:
+            return
+
+        setattr(self.garage_cfg, field_name, new_val)
+        if field_name == "chassis_length_cm" and self.garage_cfg.total_length_cm() > 25.0:
+            self.garage_cfg.bracket_depth_cm = max(2.0, round(25.0 - self.garage_cfg.chassis_length_cm, 1))
+        elif field_name == "bracket_depth_cm" and self.garage_cfg.total_length_cm() > 25.0:
+            self.garage_cfg.chassis_length_cm = max(12.0, round(25.0 - self.garage_cfg.bracket_depth_cm, 1))
+        self.garage_cfg = self.garage_cfg.clamped()
+
+        fmts = {
+            "chassis_length_cm": "{:.1f} cm",
+            "chassis_width_cm": "{:.1f} cm",
+            "chassis_height_cm": "{:.1f} cm",
+            "wheel_diameter_cm": "{:.1f} cm",
+            "bracket_length_cm": "{:.1f} cm",
+            "bracket_depth_cm": "{:.1f} cm",
+            "bracket_height_cm": "{:.1f} cm",
+            "bracket_clearance_cm": "{:.1f} cm",
+            "pocket_depth_cm": "{:.1f} cm",
+            "bracket_angle_deg": "{:.0f} deg",
+        }
+        self._suppress_slider_cb = True
+        for k, fstr in fmts.items():
+            v = getattr(self.garage_cfg, k)
+            vl = self._dims_widgets.get(f"vl_{k}")
+            if vl is not None:
+                vl["text"] = fstr.format(v)
+            if k != field_name:
+                other_sl = self._dims_widgets.get(f"sl_{k}")
+                if other_sl is not None and abs(float(other_sl["value"]) - v) > 0.09:
+                    other_sl["value"] = v
+        self._suppress_slider_cb = False
+        self._auto_focus_for_field(field_name)
+        self._refresh_dims_readout()
+
+    def _refresh_dims_readout(self) -> None:
+        ok, errs = self.garage_cfg.validate()
+        tot_l = self.garage_cfg.total_length_cm()
+        eff_h = self.garage_cfg.effective_height_cm()
+        if ok:
+            self._dims_widgets["box_lbl"]["text"] = (
+                f"TOTAL ENVELOPE:  {tot_l:.1f}L x {self.garage_cfg.chassis_width_cm:.1f}W x {eff_h:.1f}H cm   [SPEC OK]"
+            )
+            self._dims_widgets["box_lbl"]["text_fg"] = (0.30, 0.98, 0.50, 1.0)
+        else:
+            self._dims_widgets["box_lbl"]["text"] = f"VIOLATION: {errs[0]}"
+            self._dims_widgets["box_lbl"]["text_fg"] = (1.0, 0.30, 0.25, 1.0)
+        self._dims_widgets["note_lbl"]["text"] = (
+            f"Wedge H: {self.garage_cfg.bracket_height_cm:.1f}cm  |  Clearance: {self.garage_cfg.bracket_clearance_cm:.1f}cm  |  "
+            f"Pocket: {self.garage_cfg.pocket_depth_cm:.1f}cm"
+        )
+        self.cb["preview_garage_bot"](self.garage_cfg)
+
+    def close_dimensions_to_garage(self) -> None:
+        self.show_garage(self.garage_team, self.garage_cfg.clamped(), return_to=self.garage_return_to)
+
+    def _apply_from_dims(self) -> None:
+        self.cb["apply_garage"](self.garage_team, self.garage_cfg.clamped(), self.garage_return_to)
+
+    # ------------------------------------------------------------------
+    # LIVE MATCH TELEMETRY HUD
+    # ------------------------------------------------------------------
+    def show_hud(self, mode_label: str) -> None:
+        self.hide_all()
+        root = DirectFrame(parent=self.base.aspect2d, frameColor=(0, 0, 0, 0))
+        self.hud_root = root
+        self._hud.clear()
+
+        sb = DirectFrame(parent=root, frameColor=COL_BG, frameSize=(-0.62, 0.62, -0.11, 0.11), pos=(0, 0, 0.87))
+        self._hud["score_a"] = _lbl(sb, "0", (-0.36, 0, -0.025), scale=0.085, fg=COL_TEAM_A)
+        self._hud["score_b"] = _lbl(sb, "0", (0.36, 0, -0.025), scale=0.085, fg=COL_TEAM_B)
+        self._hud["clock"] = _lbl(sb, "02:30", (0.0, 0, -0.005), scale=0.072, fg=COL_TEXT)
+        self._hud["half"] = _lbl(sb, mode_label, (0.0, 0, -0.078), scale=0.032, fg=COL_GOLD)
+        self._hud["goals_a"] = _lbl(sb, "G:0 F:0", (-0.36, 0, -0.082), scale=0.030, fg=COL_MUTED)
+        self._hud["goals_b"] = _lbl(sb, "G:0 F:0", (0.36, 0, -0.082), scale=0.030, fg=COL_MUTED)
+
+        callout_bg = DirectFrame(parent=root, frameColor=(0.06, 0.08, 0.12, 0.78), frameSize=(-0.72, 0.72, -0.048, 0.048), pos=(0, 0, 0.695))
+        self._hud["callout_bg"] = callout_bg
+        self._hud["callout"] = _lbl(callout_bg, "", (0.0, 0, -0.014), scale=0.044, fg=COL_GOLD)
+        callout_bg.hide()
+
+        dl_frame = DirectFrame(parent=root, frameColor=COL_BG, frameSize=(-0.34, 0.34, -0.055, 0.055), pos=(0, 0, 0.56))
+        self._hud["deadlock_frame"] = dl_frame
+        self._hud["deadlock_lbl"] = _lbl(dl_frame, "7s DEADLOCK: 0.0s", (0, 0, 0.015), scale=0.034, fg=(1.0, 0.72, 0.18, 1.0))
+        self._hud["deadlock_bar"] = DirectWaitBar(
+            parent=dl_frame,
+            range=DEADLOCK_LIMIT_SEC,
+            value=0.0,
+            pos=(0, 0, -0.025),
+            scale=0.30,
+            barColor=(1.0, 0.38, 0.14, 1.0),
+            frameColor=(0.18, 0.20, 0.24, 1.0),
+        )
+        dl_frame.hide()
+
+        for idx, xpos, col in ((TEAM_A, -0.92, COL_TEAM_A), (TEAM_B, 0.92, COL_TEAM_B)):
+            card = DirectFrame(parent=root, frameColor=COL_BG, frameSize=(-0.36, 0.36, -0.17, 0.17), pos=(xpos, 0, -0.80))
+            self._hud[f"name_{idx}"] = _lbl(card, "", (-0.33, 0, 0.12), scale=0.034, fg=col, align=TextNode.ALeft)
+            self._hud[f"batt_lbl_{idx}"] = _lbl(card, "BATT", (-0.33, 0, 0.055), scale=0.028, fg=COL_MUTED, align=TextNode.ALeft)
+            self._hud[f"batt_bar_{idx}"] = DirectWaitBar(
+                parent=card, range=100.0, value=100.0, pos=(0.06, 0, 0.062), scale=0.25,
+                barColor=(0.22, 0.85, 0.45, 1.0), frameColor=(0.16, 0.19, 0.24, 1.0),
+            )
+            self._hud[f"int_lbl_{idx}"] = _lbl(card, "ARMOR", (-0.33, 0, -0.015), scale=0.028, fg=COL_MUTED, align=TextNode.ALeft)
+            self._hud[f"int_bar_{idx}"] = DirectWaitBar(
+                parent=card, range=100.0, value=100.0, pos=(0.06, 0, -0.008), scale=0.25,
+                barColor=(0.30, 0.72, 1.0, 1.0), frameColor=(0.16, 0.19, 0.24, 1.0),
+            )
+            self._hud[f"meta_{idx}"] = _lbl(card, "", (-0.33, 0, -0.10), scale=0.029, fg=COL_TEXT, align=TextNode.ALeft)
+
+        hint_bg = DirectFrame(parent=root, frameColor=(0.06, 0.08, 0.12, 0.82), frameSize=(-0.98, 0.98, -0.032, 0.032), pos=(0, 0, -0.962))
+        self._hud["cam_hint"] = _lbl(hint_bg, "", (0.0, 0, -0.011), scale=0.027, fg=COL_TEXT)
+
+    def update_hud(
+        self,
+        ref: MatchReferee,
+        physics: RoboSoccerPhysics,
+        cam_name: str,
+        tags: List[str],
+        use_pad_prompts: bool = False,
+    ) -> None:
+        if self.hud_root is None:
+            return
+        g = self._glyphs()
+        self._hud["score_a"]["text"] = str(ref.teams[TEAM_A].score)
+        self._hud["score_b"]["text"] = str(ref.teams[TEAM_B].score)
+        self._hud["goals_a"]["text"] = f"G:{ref.teams[TEAM_A].goals}  F:{ref.teams[TEAM_A].fouls}"
+        self._hud["goals_b"]["text"] = f"G:{ref.teams[TEAM_B].goals}  F:{ref.teams[TEAM_B].fouls}"
+
+        mins = int(ref.clock_sec) // 60
+        secs = int(ref.clock_sec) % 60
+        self._hud["clock"]["text"] = "FREE" if ref.freeplay else f"{mins:02d}:{secs:02d}"
+
+        if ref.phase == ref.PHASE_WARMUP:
+            skip_key = g["confirm"] if use_pad_prompts else "SPACE"
+            self._hud["half"]["text"] = f"WARM-UP ({skip_key}: START)"
+        elif ref.phase == ref.PHASE_GOAL_REPLAY:
+            skip_key = g["confirm"] if use_pad_prompts else "SPACE"
+            self._hud["half"]["text"] = f"INSTANT REPLAY 0.38x ({skip_key}: SKIP)"
+        elif ref.freeplay:
+            self._hud["half"]["text"] = "PRACTICE / FREEPLAY"
+        else:
+            self._hud["half"]["text"] = f"HALF {ref.half} / 2  |  ROBO SOCCER"
+
+        if ref.phase == ref.PHASE_COUNTDOWN:
+            cnt = max(1, int(ref.phase_timer) + 1)
+            self._hud["callout_bg"].show()
+            self._hud["callout"]["text"] = f"KICKOFF IN {cnt}..."
+            self._hud["callout"]["text_fg"] = COL_GOLD
+        elif ref.phase == ref.PHASE_GOAL_REPLAY:
+            skip_key = g["confirm"] if use_pad_prompts else "SPACE"
+            self._hud["callout_bg"].show()
+            self._hud["callout"]["text"] = f"INSTANT REPLAY 0.38x  —  PRESS [{skip_key}] TO SKIP"
+            self._hud["callout"]["text_fg"] = COL_GOLD
+        elif ref.callout_timer > 0.0 and ref.callout_text:
+            self._hud["callout_bg"].show()
+            self._hud["callout"]["text"] = ref.callout_text
+            self._hud["callout"]["text_fg"] = ref.callout_color
+        else:
+            self._hud["callout_bg"].hide()
+            self._hud["callout"]["text"] = ""
+
+        if ref.deadlock_timer > 0.35:
+            self._hud["deadlock_frame"].show()
+            self._hud["deadlock_lbl"]["text"] = f"BALL DEADLOCK: {ref.deadlock_timer:.1f}s / {DEADLOCK_LIMIT_SEC:.0f}s"
+            self._hud["deadlock_bar"]["value"] = ref.deadlock_timer
+        else:
+            self._hud["deadlock_frame"].hide()
+
+        for idx in (TEAM_A, TEAM_B):
+            bot = physics.bots[idx]
+            st = ref.teams[idx]
+            ipct = bot.integrity_pct()
+            bpct = bot.battery_pct
+            self._hud[f"name_{idx}"]["text"] = f"{st.name} [{tags[idx]}]"
+            self._hud[f"batt_lbl_{idx}"]["text"] = f"BAT {bot.live_voltage:4.1f}V"
+            bbar = self._hud[f"batt_bar_{idx}"]
+            bbar["value"] = bpct
+            bbar["barColor"] = (0.95, 0.25, 0.20, 1.0) if bpct < 20 else (
+                (0.95, 0.78, 0.18, 1.0) if bpct < 45 else (0.22, 0.85, 0.45, 1.0)
+            )
+            self._hud[f"int_lbl_{idx}"]["text"] = f"INT {ipct:3.0f}%"
+            ibar = self._hud[f"int_bar_{idx}"]
+            ibar["value"] = ipct
+            ibar["barColor"] = (0.95, 0.25, 0.20, 1.0) if ipct < 30 else (
+                (0.95, 0.75, 0.18, 1.0) if ipct < 60 else (0.30, 0.72, 1.0, 1.0)
+            )
+            self._hud[f"meta_{idx}"]["text"] = (
+                f"Spd: {bot.speed_mps():.2f} m/s  |  Free Reset: {st.free_resets_left}  |  Fouls: {st.fouls}"
+            )
+
+        if use_pad_prompts:
+            self._hud["cam_hint"]["text"] = (
+                f"[{g['camera']}] Cam: {cam_name}  |  [{g['reset']}] Reset  [{g['repair']}] Repair  "
+                f"[{g['confirm']}] Skip  [{g['mute']}] Mute  [{g['pause']}] Pause"
+            )
+        else:
+            self._hud["cam_hint"]["text"] = (
+                f"[C] Cam: {cam_name}  |  [R] P1 Reset  [T] P1 Repair  |  "
+                f"[Shift] P2 Reset  [P] P2 Repair  |  [M] Mute  [Esc] Pause"
+            )
+
+    # ------------------------------------------------------------------
+    # IN-MATCH PAUSE MENU (Start / Options / Esc)
+    # ------------------------------------------------------------------
+    def show_pause_overlay(self, cam_name: str, gamepad_mode: str) -> None:
+        if self.pause_root is not None:
+            return
+        g = self._glyphs()
+        panel = DirectFrame(parent=self.base.aspect2d, frameColor=COL_PANEL, frameSize=(-0.64, 0.64, -0.58, 0.58), pos=(0, 0, 0.0))
+        self.pause_root = panel
+        self._pause_widgets.clear()
+
+        _lbl(panel, "MATCH PAUSED", (0, 0, 0.44), scale=0.062, fg=COL_GOLD)
+        b_res = _btn(panel, "RESUME MATCH", (0, 0, 0.27), self.cb["resume_match"], scale=0.048, width=18.5, color=COL_BTN_ACCENT)
+        b_cam = _btn(panel, f"Camera: {cam_name}", (0, 0, 0.12), self.cb["cycle_camera_from_pause"], scale=0.042, width=22.0)
+        b_gp = _btn(
+            panel,
+            f"P1 Pad: {GAMEPAD_MODE_LABELS[gamepad_mode]}",
+            (0, 0, -0.02),
+            self.cb["cycle_p1_gamepad_mode"],
+            scale=0.036,
+            width=28.0,
+        )
+        b_rst = _btn(panel, "RESTART MATCH", (0, 0, -0.17), self.cb["start_match"], scale=0.044, width=19.5)
+        b_menu = _btn(panel, "MAIN MENU", (0, 0, -0.32), self.cb["return_menu"], scale=0.044, width=19.5, color=COL_BTN_WARN)
+        footer_lbl = _lbl(panel, "", (0, 0, -0.48), scale=0.030, fg=COL_MUTED)
+
+        self._pause_widgets["cam_btn"] = b_cam
+        self._pause_widgets["gp_btn"] = b_gp
+        self._pause_widgets["footer"] = footer_lbl
+        self.refresh_prompt_hints()
+
+        self.nav.set_items(
+            [
+                NavItem(b_res, "button", COL_BTN_ACCENT, self.cb["resume_match"]),
+                NavItem(b_cam, "button", COL_BTN, self.cb["cycle_camera_from_pause"], self.cb["cycle_camera_from_pause"], self.cb["cycle_camera_from_pause"]),
+                NavItem(b_gp, "button", COL_BTN, self.cb["cycle_p1_gamepad_mode"], self.cb["cycle_p1_gamepad_mode"], self.cb["cycle_p1_gamepad_mode"]),
+                NavItem(b_rst, "button", COL_BTN, self.cb["start_match"]),
+                NavItem(b_menu, "button", COL_BTN_WARN, self.cb["return_menu"]),
+            ],
+            default_index=0,
+        )
+
+    def update_pause_labels(self, cam_name: str, gamepad_mode: str) -> None:
+        if self.pause_root is None:
+            return
+        if "cam_btn" in self._pause_widgets:
+            self._pause_widgets["cam_btn"]["text"] = f"Camera: {cam_name}"
+        if "gp_btn" in self._pause_widgets:
+            self._pause_widgets["gp_btn"]["text"] = f"P1 Pad: {GAMEPAD_MODE_LABELS[gamepad_mode]}"
+
+    def hide_pause_overlay(self) -> None:
+        if self.pause_root is not None:
+            self.pause_root.destroy()
+            self.pause_root = None
+            self._pause_widgets.clear()
+            self.nav.clear()
+
+    # ------------------------------------------------------------------
+    # HALFTIME MAINTENANCE PIT-STOP
+    # ------------------------------------------------------------------
+    def show_halftime_overlay(self, ref: MatchReferee) -> None:
+        if self.halftime_root is not None:
+            return
+        panel = DirectFrame(parent=self.base.aspect2d, frameColor=COL_PANEL, frameSize=(-0.72, 0.72, -0.54, 0.54), pos=(0, 0, 0.02))
+        self.halftime_root = panel
+        _lbl(panel, "HALFTIME MAINTENANCE BREAK", (0, 0, 0.40), scale=0.062, fg=COL_GOLD)
+        _lbl(
+            panel,
+            f"Score: {ref.teams[TEAM_A].name}  {ref.teams[TEAM_A].score}  -  {ref.teams[TEAM_B].score}  {ref.teams[TEAM_B].name}",
+            (0, 0, 0.28),
+            scale=0.044,
+            fg=COL_TEXT,
+        )
+        _lbl(
+            panel,
+            "Both bots receive FREE 100% structural repair & fresh batteries.\nYou may also re-tune your bot specs before 2nd Half!",
+            (0, 0, 0.15),
+            scale=0.036,
+            fg=COL_MUTED,
+        )
+        self._halftime_widgets["timer"] = _lbl(panel, "Auto-start in 60s", (0, 0, 0.01), scale=0.042, fg=COL_TEAM_A)
+        b_a = _btn(panel, "RE-TUNE TEAM A", (-0.34, 0, -0.14), self.cb["open_garage"], extra_args=[TEAM_A, "halftime"], scale=0.042, width=15.0)
+        b_b = _btn(panel, "RE-TUNE TEAM B", (0.34, 0, -0.14), self.cb["open_garage"], extra_args=[TEAM_B, "halftime"], scale=0.042, width=15.0)
+        b_go = _btn(panel, "START 2ND HALF NOW", (0, 0, -0.34), self.cb["start_second_half"], scale=0.052, width=20.0, color=COL_BTN_ACCENT)
+        self.nav.set_items(
+            [
+                NavItem(b_go, "button", COL_BTN_ACCENT, self.cb["start_second_half"]),
+                NavItem(b_a, "button", COL_BTN, lambda: self.cb["open_garage"](TEAM_A, "halftime")),
+                NavItem(b_b, "button", COL_BTN, lambda: self.cb["open_garage"](TEAM_B, "halftime")),
+            ],
+            default_index=0,
+        )
+
+    def update_halftime_overlay(self, ref: MatchReferee) -> None:
+        if self.halftime_root is not None and "timer" in self._halftime_widgets:
+            self._halftime_widgets["timer"]["text"] = f"Maintenance window: {int(ref.phase_timer)}s remaining"
+
+    def hide_halftime_overlay(self) -> None:
+        if self.halftime_root is not None:
+            self.halftime_root.destroy()
+            self.halftime_root = None
+            self.nav.clear()
+
+    # ------------------------------------------------------------------
+    # MID-MATCH REPAIR TIMEOUT PIT-STOP (-1 PT / 10 SIM SEC)
+    # ------------------------------------------------------------------
+    def show_repair_overlay(self, ref: MatchReferee) -> None:
+        if self.repair_root is not None or ref.repair_team is None:
+            return
+        team = ref.repair_team
+        panel = DirectFrame(parent=self.base.aspect2d, frameColor=COL_PANEL, frameSize=(-0.66, 0.66, -0.44, 0.44), pos=(0, 0, 0.0))
+        self.repair_root = panel
+        _lbl(panel, f"REPAIR TIMEOUT — {ref.teams[team].name}", (0, 0, 0.31), scale=0.052, fg=COL_GOLD)
+        _lbl(panel, "Competition Rule: -1 Point per 10 simulated seconds (max 3 min)", (0, 0, 0.21), scale=0.032, fg=COL_MUTED)
+        self._repair_widgets["stats"] = _lbl(panel, "", (0, 0, 0.05), scale=0.042, fg=COL_TEXT)
+        self._repair_widgets["penalty"] = _lbl(panel, "", (0, 0, -0.12), scale=0.040, fg=(1.0, 0.40, 0.25, 1.0))
+        b_res = _btn(panel, "RESUME MATCH NOW", (0, 0, -0.29), self.cb["finish_repair"], scale=0.048, width=19.0, color=COL_BTN_ACCENT)
+        self.nav.set_items([NavItem(b_res, "button", COL_BTN_ACCENT, self.cb["finish_repair"])], default_index=0)
+
+    def update_repair_overlay(self, ref: MatchReferee, physics: RoboSoccerPhysics) -> None:
+        if self.repair_root is None or ref.repair_team is None:
+            return
+        t = ref.repair_team
+        bot = physics.bots[t]
+        self._repair_widgets["stats"]["text"] = (
+            f"Integrity: {bot.integrity_pct():5.1f}%   |   Battery: {bot.battery_pct:5.1f}%\n"
+            f"Repair Time Used: {ref.teams[t].repair_sec_used:5.1f}s / {MAX_REPAIR_TIMEOUT_SEC:.0f}s"
+        )
+        self._repair_widgets["penalty"]["text"] = (
+            f"This Pit-Stop: {ref.repair_sim_elapsed:.1f} sim sec   |   Points Deducted: -{ref.repair_penalties_charged} pts"
+        )
+
+    def hide_repair_overlay(self) -> None:
+        if self.repair_root is not None:
+            self.repair_root.destroy()
+            self.repair_root = None
+            self.nav.clear()
+
+    # ------------------------------------------------------------------
+    # POST-MATCH SUMMARY
+    # ------------------------------------------------------------------
+    def show_summary(self, ref: MatchReferee) -> None:
+        if self.summary_root is not None:
+            return
+        panel = DirectFrame(parent=self.base.aspect2d, frameColor=COL_PANEL, frameSize=(-0.78, 0.78, -0.60, 0.60), pos=(0, 0, 0.0))
+        self.summary_root = panel
+        _lbl(panel, "MATCH COMPLETE — ROBO SOCCER 3D", (0, 0, 0.46), scale=0.056, fg=COL_GOLD)
+        _lbl(panel, ref.finish_reason, (0, 0, 0.34), scale=0.042, fg=(0.35, 0.98, 0.52, 1.0))
+
+        sa, sb = ref.teams[TEAM_A], ref.teams[TEAM_B]
+        summary_txt = (
+            f"{sa.name:22s}  |  Score: {sa.score:3d}  |  Goals: {sa.goals} (+{sa.goals*10})  "
+            f"|  Fouls: {sa.fouls} (-{sa.fouls})  |  Repair: -{sa.repair_penalty_pts}\n\n"
+            f"{sb.name:22s}  |  Score: {sb.score:3d}  |  Goals: {sb.goals} (+{sb.goals*10})  "
+            f"|  Fouls: {sb.fouls} (-{sb.fouls})  |  Repair: -{sb.repair_penalty_pts}"
+        )
+        _lbl(panel, summary_txt, (0, 0, 0.06), scale=0.032, fg=COL_TEXT)
+
+        b_rem = _btn(panel, "REMATCH", (-0.36, 0, -0.32), self.cb["start_match"], scale=0.050, width=13.0, color=COL_BTN_ACCENT)
+        b_menu = _btn(panel, "MAIN MENU", (0.36, 0, -0.32), self.cb["return_menu"], scale=0.050, width=13.0, color=COL_BTN)
+        self.nav.set_items(
+            [
+                NavItem(b_rem, "button", COL_BTN_ACCENT, self.cb["start_match"]),
+                NavItem(b_menu, "button", COL_BTN, self.cb["return_menu"]),
+            ],
+            default_index=0,
+        )
