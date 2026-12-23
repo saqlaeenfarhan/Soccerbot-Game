@@ -15,12 +15,12 @@ A 3D Python desktop simulator built with **Panda3D** and 3D rigid-body physics, 
   - **Interactive Halftime Maintenance** (free 100% repair, fresh battery, and mid-match re-tuning) and **Mid-Match Repair Timeout** (`-1 pt` per 10 simulated seconds, accelerated 10 s / 1.5 s real time, up to 3 min)
   - **Reckless Permanent-Damage Disqualification (DQ)**
 - **Game Modes & AI:** Quick Match (`1P vs AI` or `Local 2P` on the same PC) + `Practice / Freeplay`. AI offers 3 tiers (`Rookie`, `Competitor`, `Champion`) × 3 playstyles (`U-Cradle Striker`, `Aggressive Rammer`, `Defensive Blocker`).
-- **Cameras, Replays & Synthesized Audio:** Switchable **Sideline Broadcast**, **Top-Down Tactical**, and **Behind-Bot Chase** cameras, **0.38× slow-motion goal replays**, and synthesized RPM/voltage DC motor whine, collision impacts, referee whistles, and goal horn.
+- **Cameras, Replays & Synthesized Audio:** Switchable **Sideline Broadcast**, **Goalpost Eye-Level**, and **Behind-Bot Chase** cameras, **0.38× slow-motion goal replays** (skippable with `Space` / `A` / `Cross`), 3D collision sparks & tire dust, and synthesized RPM/voltage motor whine, material impacts, wall scrape, whistles, and goal horn.
 
 ## Running the Simulator
 
 ### Windows (One-Click)
-Double-click **`play.bat`** — on the first run it automatically creates `.venv`, installs `panda3d`, `numpy`, and `pillow` (requires Python 3.10–3.13), and launches the game.
+Double-click **`Play Robo Soccer.exe`** (or **`play.bat`**) — on the first run it automatically creates `.venv`, installs `panda3d`, `numpy`, and `pillow` (requires Python 3.10–3.13), and launches the game.
 
 ### Manual Setup (Any OS)
 ```powershell

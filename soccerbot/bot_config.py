@@ -185,9 +185,9 @@ class BotConfig:
         drive_force = (14.8 + 9.2 * v_norm) * (0.78 + 0.32 * self.tire_grip) * (1.08 - 0.16 * wd_norm)
         turn_torque = (2.6 + 1.6 * v_norm) * (0.85 + 0.25 * self.tire_grip)
         battery_drain_rate = 0.0022 + 0.0038 * (v_norm ** 1.45)
-        armor_bonus = {"bumper": 1.25, "wedge": 1.12, "u_cradle": 0.95, "v_scoop": 1.00}[
-            self.bracket_shape
-        ]
+        armor_bonus = {"bumper": 1.25, "wedge": 1.12, "u_cradle": 0.95, "v_scoop": 1.00}.get(
+            self.bracket_shape, 1.0
+        )
         mat_p = self.material_props()
         max_integrity = (80.0 + 40.0 * w_norm) * armor_bonus * mat_p["armor_mult"]
 
@@ -211,6 +211,8 @@ class BotConfig:
             cfg.bracket_shape = "u_cradle"
         if cfg.material not in CHASSIS_MATERIALS:
             cfg.material = "aluminum"
+        if cfg.control_mode not in ("rc", "tank"):
+            cfg.control_mode = "rc"
         if cfg.gamepad_mode not in GAMEPAD_MODES:
             cfg.gamepad_mode = "dual_rc"
         cfg.weight_kg = max(BOT_MIN_WEIGHT, min(BOT_MAX_WEIGHT, round(cfg.weight_kg, 2)))
@@ -221,8 +223,6 @@ class BotConfig:
         cfg.bracket_depth_cm = max(2.0, min(9.5, round(cfg.bracket_depth_cm, 1)))
         cfg.bracket_height_cm = max(2.5, min(14.0, round(cfg.bracket_height_cm, 1)))
         cfg.bracket_clearance_cm = max(0.3, min(4.0, round(cfg.bracket_clearance_cm, 1)))
-        max_gap = max(7.2, min(16.0, cfg.chassis_width_cm - 3.6))
-        cfg.bracket_gap_cm = max(7.2, min(max_gap, round(cfg.bracket_gap_cm, 1)))
         cfg.pocket_depth_cm = max(0.0, min(min(6.0, cfg.bracket_depth_cm + 2.5), round(cfg.pocket_depth_cm, 1)))
         cfg.bracket_angle_deg = max(
             BRACKET_MIN_ANGLE_DEG, min(BRACKET_MAX_ANGLE_DEG, round(cfg.bracket_angle_deg, 1))
@@ -234,6 +234,9 @@ class BotConfig:
         cfg.chassis_length_cm = max(12.0, min(max_body_len, round(cfg.chassis_length_cm, 1)))
         cfg.chassis_width_cm = max(14.0, min(24.5, round(cfg.chassis_width_cm, 1)))
         cfg.chassis_height_cm = max(6.5, min(19.5, round(cfg.chassis_height_cm, 1)))
+        # Clamp bracket_gap_cm AFTER chassis_width_cm is clamped!
+        max_gap = max(7.2, min(16.0, cfg.chassis_width_cm - 3.6))
+        cfg.bracket_gap_cm = max(7.2, min(max_gap, round(cfg.bracket_gap_cm, 1)))
         return cfg
 
     def to_dict(self) -> dict:

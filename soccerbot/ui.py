@@ -257,8 +257,37 @@ class GameUI:
             else:
                 self._preview_view_lbl["text"] = f"PREVIEW VIEW: {cur_mode}  (Auto-focuses on slider change)"
 
+    def is_text_entry_focused(self) -> bool:
+        """Return True when the Garage Bot Name DirectEntry currently holds keyboard focus."""
+        if self.garage_root is None:
+            return False
+        ne = self._garage_widgets.get("name_entry")
+        if ne is None:
+            return False
+        try:
+            return bool(ne["focus"])
+        except Exception:
+            return False
+
+    def unfocus_text_entry(self) -> None:
+        if self.garage_root is None:
+            return
+        ne = self._garage_widgets.get("name_entry")
+        if ne is not None:
+            try:
+                ne["focus"] = 0
+            except Exception:
+                pass
+
     def hide_all(self) -> None:
         self.nav.clear()
+        self._garage_widgets.clear()
+        self._dims_widgets.clear()
+        self._pause_widgets.clear()
+        self._hud.clear()
+        self._halftime_widgets.clear()
+        self._repair_widgets.clear()
+        self._preview_view_lbl = None
         for attr in (
             "menu_root",
             "garage_root",
@@ -426,7 +455,7 @@ class GameUI:
         self.garage_return_to = return_to
         self.garage_cfg = BotConfig.from_dict(current_cfg.to_dict())
         self.presets = load_all_presets()
-        self.preset_idx = 0
+        self.preset_idx = next((i for i, p in enumerate(self.presets) if p.name == self.garage_cfg.name), 0)
         self._garage_widgets.clear()
 
         root = DirectFrame(parent=self.base.aspect2d, frameColor=(0, 0, 0, 0))
@@ -999,6 +1028,12 @@ class GameUI:
         elif ref.phase == ref.PHASE_GOAL_REPLAY:
             skip_key = g["confirm"] if use_pad_prompts else "SPACE"
             self._hud["half"]["text"] = f"INSTANT REPLAY 0.38x ({skip_key}: SKIP)"
+        elif ref.phase == ref.PHASE_HALFTIME:
+            self._hud["half"]["text"] = "HALFTIME MAINTENANCE BREAK"
+        elif ref.phase == ref.PHASE_REPAIR:
+            self._hud["half"]["text"] = "REPAIR TIMEOUT"
+        elif ref.phase == ref.PHASE_FINISHED:
+            self._hud["half"]["text"] = "FULL TIME  |  ROBO SOCCER"
         elif ref.freeplay:
             self._hud["half"]["text"] = "PRACTICE / FREEPLAY"
         else:
@@ -1163,6 +1198,7 @@ class GameUI:
         if self.halftime_root is not None:
             self.halftime_root.destroy()
             self.halftime_root = None
+            self._halftime_widgets.clear()
             self.nav.clear()
 
     # ------------------------------------------------------------------
@@ -1198,6 +1234,7 @@ class GameUI:
         if self.repair_root is not None:
             self.repair_root.destroy()
             self.repair_root = None
+            self._repair_widgets.clear()
             self.nav.clear()
 
     # ------------------------------------------------------------------

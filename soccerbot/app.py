@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from pathlib import Path
 from typing import List, Optional
 
@@ -11,6 +12,7 @@ from panda3d.core import (
     AmbientLight,
     AntialiasAttrib,
     DirectionalLight,
+    Filename,
     KeyboardButton,
     NodePath,
     Point3,
@@ -41,18 +43,30 @@ class RoboSoccerApp(ShowBase):
     """Orchestrates 3D scene, cameras, 3D physics, AI, competition referee, audio, and UI."""
 
     def __init__(self) -> None:
-        loadPrcFileData(
-            "",
-            "\n".join(
-                [
-                    "window-title Robo Soccer 3D Simulator",
-                    "win-size 1366 768",
-                    "framebuffer-multisample 1",
-                    "multisamples 4",
-                    "sync-video 1",
-                ]
-            ),
-        )
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                    "RoboSoccer3D.Simulator"
+                )
+            except Exception:
+                pass
+
+        prc_lines = [
+            "window-title Robo Soccer 3D Simulator",
+            "win-size 1366 768",
+            "framebuffer-multisample 1",
+            "multisamples 4",
+            "sync-video 1",
+        ]
+        icon_path = Path(__file__).resolve().parent.parent / "assets" / "soccerbot.ico"
+        if icon_path.exists():
+            prc_lines.append(
+                f"icon-filename {Filename.fromOsSpecific(str(icon_path)).getFullpath()}"
+            )
+
+        loadPrcFileData("", "\n".join(prc_lines))
         super().__init__()
         self.disableMouse()
         self.camLens.setNear(0.1)
@@ -354,6 +368,7 @@ class RoboSoccerApp(ShowBase):
     def finish_repair_timeout(self) -> None:
         if self.referee and self.physics:
             self.ui.hide_repair_overlay()
+            self.replay.clear()
             self.referee.finish_repair_timeout(self.physics)
 
     # ------------------------------------------------------------------
@@ -361,11 +376,21 @@ class RoboSoccerApp(ShowBase):
     # ------------------------------------------------------------------
     def _on_key_hotkey(self, fn, *args) -> None:
         self.inputs.mark_keyboard_used()
+        # Do not hijack letters/hotkeys while the user is typing in Garage's Bot Name box!
+        if self.ui.is_text_entry_focused():
+            if fn == self._on_escape:
+                self.ui.unfocus_text_entry()
+            return
         fn(*args)
 
     def _cycle_camera(self) -> None:
-        if self.screen_state == "match":
-            self.camera_idx = (self.camera_idx + 1) % len(CAMERA_MODES)
+        if self.screen_state == "garage":
+            self._cycle_garage_view()
+        elif self.screen_state == "match":
+            if self.paused:
+                self._cycle_camera_from_pause()
+            else:
+                self.camera_idx = (self.camera_idx + 1) % len(CAMERA_MODES)
 
     def _toggle_mute(self) -> None:
         muted = self.audio.toggle_mute()
@@ -373,14 +398,15 @@ class RoboSoccerApp(ShowBase):
             self.referee.set_callout("AUDIO MUTED" if muted else "AUDIO UNMUTED", (0.75, 0.85, 1.0, 1.0), 1.4)
 
     def _request_reset(self, team: int) -> None:
-        if self.screen_state != "match" or not self.referee or not self.physics:
+        if self.screen_state != "match" or self.paused or not self.referee or not self.physics:
             return
         if team == TEAM_B and self.ui.game_mode != "local_2p":
             return
+        self.replay.clear()
         self.referee.request_free_reset(team, self.physics)
 
     def _request_repair(self, team: int) -> None:
-        if self.screen_state != "match" or not self.referee or not self.physics:
+        if self.screen_state != "match" or self.paused or not self.referee or not self.physics:
             return
         if team == TEAM_B and self.ui.game_mode != "local_2p":
             return
@@ -390,7 +416,7 @@ class RoboSoccerApp(ShowBase):
             self.ui.show_repair_overlay(self.referee)
 
     def _on_space(self) -> None:
-        if self.screen_state != "match" or not self.referee or not self.physics:
+        if self.screen_state != "match" or self.paused or not self.referee or not self.physics:
             return
         if self.referee.phase == MatchReferee.PHASE_WARMUP:
             self.referee.skip_warmup(self.physics)
@@ -408,15 +434,21 @@ class RoboSoccerApp(ShowBase):
                 self.resume_match()
             elif self.referee and self.referee.phase == MatchReferee.PHASE_FINISHED:
                 self.return_to_menu()
-            elif self.referee and self.referee.phase in (MatchReferee.PHASE_HALFTIME, MatchReferee.PHASE_REPAIR):
-                self.return_to_menu()
+            elif self.referee and self.referee.phase == MatchReferee.PHASE_REPAIR:
+                self.finish_repair_timeout()
+            elif self.referee and self.referee.phase == MatchReferee.PHASE_HALFTIME:
+                return
             else:
                 self.pause_match()
         elif self.screen_state == "garage":
             if self.ui.dims_root is not None:
                 self.ui.close_dimensions_to_garage()
-            elif self.ui.garage_return_to == "halftime":
-                self.apply_garage(self.ui.garage_team, self.ui.garage_cfg.clamped(), "halftime")
+            elif self.ui.garage_return_to == "halftime" and self.referee is not None:
+                # Discard unsaved edits on Esc/Back (matching Main Menu behavior) and return to Halftime
+                self._destroy_garage_stage()
+                self.screen_state = "match"
+                self.ui.show_hud("HALFTIME")
+                self.ui.show_halftime_overlay(self.referee)
             else:
                 self.return_to_menu()
 
@@ -543,7 +575,9 @@ class RoboSoccerApp(ShowBase):
 
         # 1. Replay Playback Mode
         if ref.phase == MatchReferee.PHASE_GOAL_REPLAY:
+            self._shake_trauma = 0.0
             self.audio.silence_motors()
+            self.fx.update(dt)
             frame = self.replay.step_playback(dt)
             if frame is None:
                 ref.finish_goal_replay(phys)
@@ -557,9 +591,13 @@ class RoboSoccerApp(ShowBase):
         if ref.phase == MatchReferee.PHASE_HALFTIME:
             self._shake_trauma = 0.0
             self.audio.silence_motors()
+            self.fx.update(dt)
             ref.update(dt, phys, None)
-            self.ui.show_halftime_overlay(ref)
-            self.ui.update_halftime_overlay(ref)
+            if ref.phase != MatchReferee.PHASE_HALFTIME:
+                self.ui.hide_halftime_overlay()
+            else:
+                self.ui.show_halftime_overlay(ref)
+                self.ui.update_halftime_overlay(ref)
             self._update_match_camera(dt)
             self._update_hud_and_audio_events()
             return task.cont
@@ -567,11 +605,14 @@ class RoboSoccerApp(ShowBase):
         if ref.phase == MatchReferee.PHASE_REPAIR:
             self._shake_trauma = 0.0
             self.audio.silence_motors()
+            self.fx.update(dt)
             ref.update(dt, phys, None)
-            self.ui.show_repair_overlay(ref)
-            self.ui.update_repair_overlay(ref, phys)
             if ref.phase != MatchReferee.PHASE_REPAIR:
                 self.ui.hide_repair_overlay()
+                self.replay.clear()
+            else:
+                self.ui.show_repair_overlay(ref)
+                self.ui.update_repair_overlay(ref, phys)
             self._update_match_camera(dt)
             self._update_hud_and_audio_events()
             return task.cont
