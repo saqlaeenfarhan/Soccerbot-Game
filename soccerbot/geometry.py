@@ -626,7 +626,12 @@ def build_bot_visual(
     body_col = (r, g, b, 1.0)
     dark_col = (0.11, 0.12, 0.15, 1.0)
     carbon_col = (0.18, 0.20, 0.24, 1.0)
-    metal_col = (0.76, 0.79, 0.84, 1.0)
+    if cfg.material == "steel":
+        metal_col = (0.58, 0.62, 0.68, 1.0)
+    elif cfg.material == "acrylic":
+        metal_col = (0.90, 0.93, 0.97, 1.0)
+    else:
+        metal_col = (0.80, 0.84, 0.89, 1.0)
     accent_col = (min(1.0, r * 1.30 + 0.12), min(1.0, g * 1.30 + 0.12), min(1.0, b * 1.30 + 0.12), 1.0)
 
     L = cfg.chassis_length_cm * CM_TO_M

@@ -26,6 +26,7 @@ from soccerbot.controls import (
     detect_controller_family,
     mix_rc_to_tracks,
 )
+from soccerbot.fx import CollisionFXManager
 from soccerbot.geometry import build_arena_visuals, build_ball_visual, build_bot_visual
 from soccerbot.physics import CollisionReport, RoboSoccerPhysics
 from soccerbot.referee import MatchReferee
@@ -376,6 +377,61 @@ class TestRoboSoccerRulesAndPhysics(unittest.TestCase):
         self.assertEqual(PROMPT_GLYPHS["xbox"]["confirm"], "A")
         self.assertEqual(PROMPT_GLYPHS["playstation"]["confirm"], "Cross")
         self.assertEqual(PROMPT_GLYPHS["playstation"]["pause"], "Options")
+
+    def test_materials_wall_sliding_ball_spin_fx_and_quick_rules(self) -> None:
+        # 1. Material stats comparison (Steel > Aluminum > Acrylic armor; Aluminum slickest wall glide)
+        st = BotConfig(material="steel").derived_performance()
+        al = BotConfig(material="aluminum").derived_performance()
+        ac = BotConfig(material="acrylic").derived_performance()
+        self.assertGreater(st["max_integrity"], al["max_integrity"])
+        self.assertGreater(al["max_integrity"], ac["max_integrity"])
+        self.assertLess(al["wall_friction"], st["wall_friction"])
+        self.assertLess(st["wall_friction"], ac["wall_friction"])
+        self.assertEqual(ac["is_metal"], 0.0)
+
+        # 2. Metal-on-Wood glancing wall slide: driving at ~38 deg into North wall slides smoothly along +X!
+        root = NodePath("wall_slide_test")
+        phys = RoboSoccerPhysics(root, BotConfig(material="aluminum", voltage_v=22.0), BotConfig(material="steel"))
+        phys.ball_np.setPos(0.0, -0.65, 0.04)
+        phys.bots[TEAM_B].reset_pose(Point3(0.9, -0.65, 0.035), 180.0)
+        phys.bots[TEAM_A].reset_pose(Point3(-0.75, 0.55, 0.035), 38.0)  # Aimed obliquely into +Y wall
+
+        max_slide = 0.0
+        for _ in range(95):
+            rep = phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+            max_slide = max(max_slide, rep.wall_slide_speeds[TEAM_A])
+        self.assertGreater(max_slide, 0.45, f"Aluminum bot should glide smoothly along wooden wall (max_slide={max_slide:.2f})")
+        self.assertGreater(phys.bots[TEAM_A].np.getX(), 0.0, "Glancing wall contact should slide forward along wall, not stop dead")
+
+        # 3. Off-center bot-ball strike imparts Z-axis side-spin (English)
+        phys.reset_kickoff()
+        phys.bots[TEAM_B].reset_pose(Point3(0.9, 0.65, 0.035), 180.0)
+        phys.bots[TEAM_A].reset_pose(Point3(-0.45, -0.045, 0.035), 0.0)  # Slightly off-center to clip ball edge
+        max_spin_z = 0.0
+        for _ in range(55):
+            phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+            max_spin_z = max(max_spin_z, abs(phys.ball_body.getAngularVelocity().z))
+        self.assertGreater(max_spin_z, 1.0, f"Off-center ball hit should impart spin (max_spin_z={max_spin_z:.2f})")
+
+        # 4. Quick-Select Match Rules: custom half length & Arcade Fouls OFF
+        ref = MatchReferee("A", "B", freeplay=False, enable_warmup=False, half_duration_sec=60.0, enable_fouls=False)
+        self.assertAlmostEqual(ref.clock_sec, 60.0)
+        ref.phase = MatchReferee.PHASE_PLAYING
+        ref.update(0.05, phys, CollisionReport(rear_foul_offender=TEAM_A, rear_foul_reckless_dq=True))
+        self.assertEqual(ref.teams[TEAM_A].fouls, 0)
+        self.assertFalse(ref.teams[TEAM_A].disqualified)
+        self.assertEqual(ref.phase, MatchReferee.PHASE_PLAYING)
+
+        # 5. CollisionFXManager sparks & tire dust lifecycle
+        fx = CollisionFXManager(root)
+        fx.spawn_sparks(Point3(0, 0, 0.05), intensity=1.4, both_metal=True)
+        fx.maybe_spawn_tire_dust(0, Point3(0, 0, 0.02), Vec3(1.0, 0.5, 0.0), intensity=0.8)
+        self.assertGreater(len(fx.particles), 5)
+        for _ in range(45):
+            fx.update(0.02)
+        self.assertEqual(len(fx.particles), 0, "Expired particles must clean up automatically")
+        fx.cleanup()
+        phys.cleanup()
 
 
 if __name__ == "__main__":

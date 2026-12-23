@@ -54,16 +54,20 @@ class MatchReferee:
         freeplay: bool = False,
         enable_warmup: bool = False,
         enable_replay: bool = True,
+        half_duration_sec: float = HALF_DURATION_SEC,
+        enable_fouls: bool = True,
     ) -> None:
         self.freeplay = freeplay
         self.enable_replay = enable_replay
+        self.half_duration_sec: float = float(half_duration_sec)
+        self.enable_fouls: bool = bool(enable_fouls)
         self.teams: List[TeamMatchStats] = [
             TeamMatchStats(name=name_a),
             TeamMatchStats(name=name_b),
         ]
 
         self.half: int = 1
-        self.clock_sec: float = WARMUP_DURATION_SEC if (enable_warmup and not freeplay) else HALF_DURATION_SEC
+        self.clock_sec: float = WARMUP_DURATION_SEC if (enable_warmup and not freeplay) else self.half_duration_sec
         self.phase: str = (
             self.PHASE_PLAYING
             if freeplay
@@ -116,7 +120,7 @@ class MatchReferee:
             b.full_service()
         physics.reset_kickoff()
         self.half = 1
-        self.clock_sec = HALF_DURATION_SEC
+        self.clock_sec = self.half_duration_sec
         self.phase = self.PHASE_COUNTDOWN
         self.phase_timer = 2.5
         self.set_callout("WARM-UP COMPLETE — 1ST HALF KICKOFF!", (0.3, 0.95, 0.5, 1.0), 2.5)
@@ -129,7 +133,7 @@ class MatchReferee:
             b.full_service()
         physics.reset_kickoff()
         self.half = 2
-        self.clock_sec = HALF_DURATION_SEC
+        self.clock_sec = self.half_duration_sec
         self.phase = self.PHASE_COUNTDOWN
         self.phase_timer = 2.5
         self.deadlock_timer = 0.0
@@ -154,6 +158,9 @@ class MatchReferee:
         if st.free_resets_left > 0:
             st.free_resets_left -= 1
             self.set_callout(f"{st.name}: FREE RESET — RESTART FROM MARKS (0 LEFT)", (0.4, 0.88, 1.0, 1.0), 2.4)
+            self.audio_events.append("whistle_short")
+        elif not self.enable_fouls:
+            self.set_callout(f"{st.name}: ARCADE RESET — RESTART FROM MARKS", (0.4, 0.88, 1.0, 1.0), 2.2)
             self.audio_events.append("whistle_short")
         else:
             st.fouls += 1
@@ -311,8 +318,8 @@ class MatchReferee:
                 self.audio_events.append("goal_horn")
                 return
 
-            # 2. Check Rear-Hit Foul (-1 pt) & Reckless Permanent Damage DQ (Rulebook Pages 8 & 10)
-            if not self.freeplay and report.rear_foul_offender is not None:
+            # 2. Check Rear-Hit Foul (-1 pt) & Reckless Permanent Damage DQ (only when fouls enabled)
+            if not self.freeplay and self.enable_fouls and report.rear_foul_offender is not None:
                 off = report.rear_foul_offender
                 self.teams[off].fouls += 1
                 self.teams[off].score += POINTS_PER_FOUL

@@ -26,6 +26,7 @@ from .audio import CompetitionAudio
 from .bot_config import GAMEPAD_MODES, BotConfig, load_all_presets
 from .constants import TEAM_A, TEAM_B
 from .controls import InputManager
+from .fx import CollisionFXManager
 from .geometry import build_arena_visuals, build_ball_visual, build_bot_visual
 from .physics import RoboSoccerPhysics
 from .referee import MatchReferee
@@ -67,6 +68,7 @@ class RoboSoccerApp(ShowBase):
         # Lighting & competition hall arena
         self._setup_lights()
         self.arena_np = build_arena_visuals(self.render, self.textures)
+        self.fx = CollisionFXManager(self.render)
 
         # Load starting bot configs from presets (Blue Wedge for Team A, Green U-Cradle for Team B)
         presets = load_all_presets()
@@ -84,6 +86,8 @@ class RoboSoccerApp(ShowBase):
         self._menu_orbit_angle: float = 0.0
         self._space_was_down: bool = False
         self._last_prompt_source: str = "keyboard"
+        self._shake_trauma: float = 0.0
+        self._last_spark_t: float = 0.0
 
         # Active match objects
         self.physics: Optional[RoboSoccerPhysics] = None
@@ -208,7 +212,11 @@ class RoboSoccerApp(ShowBase):
             freeplay=freeplay,
             enable_warmup=self.ui.enable_warmup and not freeplay,
             enable_replay=self.ui.enable_replay,
+            half_duration_sec=self.ui.half_duration_sec,
+            enable_fouls=self.ui.enable_fouls,
         )
+        self.fx.clear()
+        self._shake_trauma = 0.0
 
     # ------------------------------------------------------------------
     # SCREEN TRANSITIONS
@@ -624,18 +632,47 @@ class RoboSoccerApp(ShowBase):
         # Advance referee state machine
         ref.update(dt, phys, report)
 
-        # Dynamic motor audio & impact sounds
+        # Dynamic motor audio, material-specific impacts, wall scrape, 3D sparks, tire dust, & camera shake
         for i, cmd in enumerate((cmd_a, cmd_b)):
             effort = 0.5 * (abs(cmd[0]) + abs(cmd[1]))
             self.audio.update_motor(i, effort, phys.bots[i].speed_mps(), phys.bots[i].live_voltage)
+            if report.bot_drift_intensity[i] > 0.25:
+                bot = phys.bots[i]
+                rear_pos = bot.np.getPos() - bot.forward_vec() * 0.08
+                self.fx.maybe_spawn_tire_dust(i, rear_pos, bot.body.getLinearVelocity(), report.bot_drift_intensity[i])
+
+        self.audio.update_wall_scrape(max(report.wall_slide_speeds))
+
         if report.bot_collision_speed > 0.35:
-            self.audio.play_impact(self.sim_time, report.bot_collision_speed, is_ball=False)
+            kind = "metal" if report.bot_impact_is_metal else "acrylic"
+            self.audio.play_impact(self.sim_time, report.bot_collision_speed, is_ball=False, kind=kind)
+            if (
+                report.bot_impact_is_metal
+                and report.bot_collision_speed > 0.92
+                and report.bot_impact_pos is not None
+                and (self.sim_time - self._last_spark_t) > 0.14
+            ):
+                self._last_spark_t = self.sim_time
+                self.fx.spawn_sparks(
+                    report.bot_impact_pos,
+                    intensity=report.bot_collision_speed / 1.5,
+                    both_metal=report.bot_impact_both_metal,
+                )
+            if report.bot_collision_speed > 1.25:
+                self._shake_trauma = min(1.0, self._shake_trauma + min(0.55, (report.bot_collision_speed - 1.05) * 0.26))
+
         if report.ball_hit_speed > 0.25:
             self.audio.play_impact(self.sim_time, report.ball_hit_speed, is_ball=True)
+        if report.ball_wall_hit_speed > 0.40:
+            self.audio.play_impact(self.sim_time, report.ball_wall_hit_speed * 0.85, is_ball=True)
         for ws in report.wall_hit_speeds:
-            if ws > 0.70:
-                self.audio.play_impact(self.sim_time, ws * 0.85, is_ball=False)
+            if ws > 0.55:
+                self.audio.play_impact(self.sim_time, ws * 0.9, is_ball=False, kind="wood")
+                if ws > 1.55:
+                    self._shake_trauma = min(1.0, self._shake_trauma + min(0.32, (ws - 1.4) * 0.14))
 
+        self.fx.update(dt)
+        self._shake_trauma = max(0.0, self._shake_trauma - dt * 3.8)
         self._sync_visuals_from_physics()
         self._update_match_camera(dt)
         self._update_hud_and_audio_events()
@@ -817,3 +854,11 @@ class RoboSoccerApp(ShowBase):
             blend = min(1.0, dt * 8.5)
             self.camera.setPos(cur + (des - cur) * blend)
             self.camera.lookAt(p + fwd * 0.45 + Vec3(0.0, 0.0, 0.05))
+
+        # Apply subtle damped camera shake on heavy metal-on-metal or wall rams
+        if self._shake_trauma > 0.01:
+            amp = 0.042 * (self._shake_trauma ** 2)
+            ox = math.sin(self.sim_time * 58.0) * amp
+            oy = math.cos(self.sim_time * 47.0) * amp
+            oz = math.sin(self.sim_time * 66.0) * amp * 0.55
+            self.camera.setPos(self.camera.getPos() + Vec3(ox, oy, oz))

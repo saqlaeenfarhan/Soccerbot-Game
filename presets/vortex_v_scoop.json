@@ -4,6 +4,7 @@
   "bracket_length_cm": 19.0,
   "bracket_depth_cm": 5.5,
   "bracket_height_cm": 4.4,
+  "bracket_clearance_cm": 0.8,
   "pocket_depth_cm": 0.0,
   "bracket_angle_deg": 118.0,
   "weight_kg": 1.8,
@@ -14,5 +15,7 @@
   "chassis_height_cm": 10.0,
   "wheel_diameter_cm": 6.4,
   "color_name": "Amber Gold",
-  "control_mode": "rc"
+  "material": "acrylic",
+  "control_mode": "rc",
+  "gamepad_mode": "dual_rc"
 }

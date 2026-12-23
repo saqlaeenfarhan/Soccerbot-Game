@@ -4,6 +4,7 @@
   "bracket_length_cm": 18.5,
   "bracket_depth_cm": 5.5,
   "bracket_height_cm": 4.6,
+  "bracket_clearance_cm": 0.8,
   "pocket_depth_cm": 3.8,
   "bracket_angle_deg": 95.0,
   "weight_kg": 2.5,
@@ -14,5 +15,7 @@
   "chassis_height_cm": 11.0,
   "wheel_diameter_cm": 6.6,
   "color_name": "Cobalt Blue",
-  "control_mode": "rc"
+  "material": "steel",
+  "control_mode": "rc",
+  "gamepad_mode": "dual_rc"
 }

@@ -36,6 +36,36 @@ GAMEPAD_MODE_LABELS = {
     "tank": "Tank-Drive (L+R Tracks)",
 }
 
+CHASSIS_MATERIALS = ("steel", "aluminum", "acrylic")
+MATERIAL_LABELS = {
+    "steel": "Steel (Heavy Armor)",
+    "aluminum": "Aluminum (Slick Glide)",
+    "acrylic": "Acrylic / PVC (Light)",
+}
+MATERIAL_PROPS: Dict[str, Dict[str, float]] = {
+    "steel": {
+        "armor_mult": 1.22,
+        "restitution": 0.28,
+        "wall_friction": 0.085,
+        "bot_friction": 0.14,
+        "is_metal": 1.0,
+    },
+    "aluminum": {
+        "armor_mult": 1.06,
+        "restitution": 0.34,
+        "wall_friction": 0.055,
+        "bot_friction": 0.11,
+        "is_metal": 1.0,
+    },
+    "acrylic": {
+        "armor_mult": 0.86,
+        "restitution": 0.40,
+        "wall_friction": 0.145,
+        "bot_friction": 0.20,
+        "is_metal": 0.0,
+    },
+}
+
 COLOR_PALETTE: Dict[str, Tuple[float, float, float]] = {
     "Cobalt Blue": (0.14, 0.42, 0.88),
     "Forest Green": (0.11, 0.50, 0.24),
@@ -68,8 +98,12 @@ class BotConfig:
     chassis_height_cm: float = 11.0       # Overall bot height <= 20 cm
     wheel_diameter_cm: float = 6.6        # Wheel outer diameter (4.5 .. 8.5 cm)
     color_name: str = "Cobalt Blue"
+    material: str = "aluminum"            # "steel" | "aluminum" | "acrylic"
     control_mode: str = "rc"              # Keyboard: "rc" (Throttle+Steer) or "tank"
     gamepad_mode: str = "dual_rc"         # Gamepad: "dual_rc" | "right_stick" | "tank"
+
+    def material_props(self) -> Dict[str, float]:
+        return MATERIAL_PROPS.get(self.material, MATERIAL_PROPS["aluminum"])
 
     def rgb(self) -> Tuple[float, float, float]:
         return COLOR_PALETTE.get(self.color_name, (0.14, 0.42, 0.88))
@@ -151,7 +185,8 @@ class BotConfig:
         armor_bonus = {"bumper": 1.25, "wedge": 1.12, "u_cradle": 0.95, "v_scoop": 1.00}[
             self.bracket_shape
         ]
-        max_integrity = (80.0 + 40.0 * w_norm) * armor_bonus
+        mat_p = self.material_props()
+        max_integrity = (80.0 + 40.0 * w_norm) * armor_bonus * mat_p["armor_mult"]
 
         return {
             "max_speed": max_speed,
@@ -160,6 +195,10 @@ class BotConfig:
             "battery_drain_rate": battery_drain_rate,
             "max_integrity": max_integrity,
             "lateral_grip": 5.5 + 8.5 * self.tire_grip,
+            "restitution": mat_p["restitution"],
+            "wall_friction": mat_p["wall_friction"],
+            "bot_friction": mat_p["bot_friction"],
+            "is_metal": mat_p["is_metal"],
         }
 
     def clamped(self) -> "BotConfig":
@@ -167,6 +206,8 @@ class BotConfig:
         cfg = BotConfig(**asdict(self))
         if cfg.bracket_shape not in BRACKET_SHAPES:
             cfg.bracket_shape = "u_cradle"
+        if cfg.material not in CHASSIS_MATERIALS:
+            cfg.material = "aluminum"
         if cfg.gamepad_mode not in GAMEPAD_MODES:
             cfg.gamepad_mode = "dual_rc"
         cfg.weight_kg = max(BOT_MIN_WEIGHT, min(BOT_MAX_WEIGHT, round(cfg.weight_kg, 2)))
@@ -217,6 +258,7 @@ DEFAULT_PRESETS: List[BotConfig] = [
         chassis_height_cm=11.0,
         wheel_diameter_cm=6.6,
         color_name="Cobalt Blue",
+        material="steel",
     ),
     BotConfig(
         name="Green U-Cradle Striker",
@@ -234,6 +276,7 @@ DEFAULT_PRESETS: List[BotConfig] = [
         chassis_height_cm=10.5,
         wheel_diameter_cm=6.6,
         color_name="Forest Green",
+        material="aluminum",
     ),
     BotConfig(
         name="Titan Heavy Defender",
@@ -251,6 +294,7 @@ DEFAULT_PRESETS: List[BotConfig] = [
         chassis_height_cm=13.0,
         wheel_diameter_cm=7.0,
         color_name="Crimson Red",
+        material="steel",
     ),
     BotConfig(
         name="Vortex V-Scoop",
@@ -268,6 +312,7 @@ DEFAULT_PRESETS: List[BotConfig] = [
         chassis_height_cm=10.0,
         wheel_diameter_cm=6.4,
         color_name="Amber Gold",
+        material="acrylic",
     ),
 ]
 

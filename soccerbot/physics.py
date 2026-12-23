@@ -43,11 +43,17 @@ from .constants import (
 
 @dataclass
 class CollisionReport:
-    """Events generated during a physics frame for referee, damage, and audio."""
+    """Events generated during a physics frame for referee, damage, FX, and audio."""
 
     bot_collision_speed: float = 0.0
+    bot_impact_pos: Optional[Point3] = None
+    bot_impact_is_metal: bool = True
+    bot_impact_both_metal: bool = True
     ball_hit_speed: float = 0.0
+    ball_wall_hit_speed: float = 0.0
     wall_hit_speeds: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    wall_slide_speeds: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    bot_drift_intensity: List[float] = field(default_factory=lambda: [0.0, 0.0])
     rear_foul_offender: Optional[int] = None   # TEAM_A or TEAM_B if rear-hit occurred
     rear_foul_reckless_dq: bool = False        # True if rear hit permanently broke victim
     bots_in_contact: bool = False
@@ -75,6 +81,8 @@ class BotPhysicsState:
         self.last_cmd_l: float = 0.0
         self.last_cmd_r: float = 0.0
         self.damage_wobble_phase: float = 0.0
+        self.wall_contact_active: bool = False
+        self.drift_intensity: float = 0.0
 
         self.body = BulletRigidBodyNode(f"bot_body_{team}")
         self.np: NodePath = parent.attachNewNode(self.body)
@@ -102,11 +110,27 @@ class BotPhysicsState:
         eff_L = max(0.09, L - inward_cut)
         body_cx = -inward_cut * 0.5
 
-        # Main chassis + 4-wheel flat contact footprint (lowest point is strictly local z = -com_z)
-        self.body.addShape(
-            BulletBoxShape(Vec3(eff_L * 0.5, W * 0.5, body_h * 0.5)),
-            TransformState.makePos(Point3(body_cx, 0.0, body_center_z)),
+        # Main chassis + 4-wheel flat contact footprint with chamfered outer corners (prevents wall corner snagging!)
+        hx, hy = eff_L * 0.5, W * 0.5
+        ch = min(0.018, hx * 0.22, hy * 0.22)
+        z0 = -self.com_z
+        z1 = body_h - self.com_z
+        chassis_hull = BulletConvexHullShape()
+        chassis_hull.setMargin(0.002)
+        oct_pts = (
+            (body_cx + hx, -hy + ch),
+            (body_cx + hx, hy - ch),
+            (body_cx + hx - ch, hy),
+            (body_cx - hx + ch, hy),
+            (body_cx - hx, hy - ch),
+            (body_cx - hx, -hy + ch),
+            (body_cx - hx + ch, -hy),
+            (body_cx + hx - ch, -hy),
         )
+        for px, py in oct_pts:
+            chassis_hull.addPoint(Point3(px, py, z0))
+            chassis_hull.addPoint(Point3(px, py, z1))
+        self.body.addShape(chassis_hull)
 
         # Front bracket physical colliders — reflect user ground clearance while staying >= +0.005m above floor plane
         front_x = L * 0.5
@@ -226,10 +250,10 @@ class BotPhysicsState:
                 )
 
         self.body.setMass(cfg.weight_kg)
-        self.body.setFriction(0.16)
-        self.body.setRestitution(0.20)
-        self.body.setLinearDamping(0.22)
-        self.body.setAngularDamping(0.62)
+        self.body.setFriction(self.perf["wall_friction"])
+        self.body.setRestitution(self.perf["restitution"])
+        self.body.setLinearDamping(0.18)
+        self.body.setAngularDamping(0.55)
         self.body.setDeactivationEnabled(False)
         self.body.setCcdMotionThreshold(0.012)
         self.body.setCcdSweptSphereRadius(0.045)
@@ -386,17 +410,23 @@ class BotPhysicsState:
             brake = -v_fwd * self.cfg.weight_kg * 3.8
             self.body.applyCentralForce(fwd_h * brake)
 
-        # Anisotropic lateral tire friction (resists sideways skidding proportional to tire_grip)
-        lat_force = -v_lat * self.cfg.weight_kg * self.perf["lateral_grip"]
-        max_lat = self.cfg.weight_kg * 9.81 * (0.70 + 0.75 * self.cfg.tire_grip)
+        # Track drift & wheel-spin intensity for rear-wheel dust puffs
+        stalled_spin = max(0.0, effort - (abs(v_fwd) / max(0.4, max_spd)))
+        self.drift_intensity = max(0.0, min(1.0, max((abs(v_lat) - 0.38) / 0.85, (stalled_spin - 0.42) * 1.4)))
+
+        # Anisotropic lateral tire friction (relaxes slightly when gliding along wooden boundary walls)
+        wall_relax = 0.55 if self.wall_contact_active else 1.0
+        lat_force = -v_lat * self.cfg.weight_kg * self.perf["lateral_grip"] * wall_relax
+        max_lat = self.cfg.weight_kg * 9.81 * (0.70 + 0.75 * self.cfg.tire_grip) * wall_relax
         lat_force = max(-max_lat, min(max_lat, lat_force))
         self.body.applyCentralForce(lat_h * lat_force)
 
-        # Skid-steer yaw torque
+        # Skid-steer yaw torque (relax passive yaw-hold when gliding off a wall so glancing deflection feels natural!)
         ang_vel = self.body.getAngularVelocity()
         max_yaw_rate = (5.8 + 2.4 * ((self.cfg.voltage_v - 12.0) / 12.0)) * max(0.2, power)
         target_yaw = steer * max_yaw_rate
-        yaw_torque = (target_yaw - ang_vel.z) * self.perf["turn_torque"] * 0.48
+        yaw_gain = 0.16 if (self.wall_contact_active and abs(steer) < 0.12) else 0.48
+        yaw_torque = (target_yaw - ang_vel.z) * self.perf["turn_torque"] * yaw_gain
         yaw_torque = max(-self.perf["turn_torque"], min(self.perf["turn_torque"], yaw_torque))
         self.body.applyTorque(Vec3(0.0, 0.0, yaw_torque))
 
@@ -425,6 +455,7 @@ class RoboSoccerPhysics:
         self.world.setGravity(Vec3(0.0, 0.0, -9.81))
 
         self.arena_bodies: List[BulletRigidBodyNode] = []
+        self.wall_normals: List[Tuple[BulletRigidBodyNode, Vec3]] = []
         self._build_arena_colliders()
 
         self.ball_body, self.ball_np = self._build_ball()
@@ -435,6 +466,8 @@ class RoboSoccerPhysics:
 
         self._rear_foul_cd: List[float] = [0.0, 0.0]
         self._damage_cd: float = 0.0
+        self._recoil_cd: float = 0.0
+        self._ball_spin_cd: float = 0.0
         self.reset_kickoff()
 
     def _add_static_box(
@@ -444,7 +477,8 @@ class RoboSoccerPhysics:
         pos: Tuple[float, float, float],
         friction: float = 0.35,
         restitution: float = 0.45,
-    ) -> None:
+        wall_inward_normal: Optional[Vec3] = None,
+    ) -> BulletRigidBodyNode:
         node = BulletRigidBodyNode(name)
         node.addShape(BulletBoxShape(Vec3(size[0] * 0.5, size[1] * 0.5, size[2] * 0.5)))
         node.setMass(0.0)
@@ -454,6 +488,9 @@ class RoboSoccerPhysics:
         np.setPos(*pos)
         self.world.attachRigidBody(node)
         self.arena_bodies.append(node)
+        if wall_inward_normal is not None:
+            self.wall_normals.append((node, wall_inward_normal))
+        return node
 
     def _build_arena_colliders(self) -> None:
         # Solid thick floor slab (top surface strictly at z = 0.0)
@@ -468,17 +505,38 @@ class RoboSoccerPhysics:
         wt = WALL_THICKNESS
         wh = WALL_HEIGHT + 0.04  # Extra lip height on collider so balls don't hop walls easily
 
-        # North & South walls
-        self._add_static_box("wall_n", (ARENA_LENGTH + wt * 2, wt, wh), (0.0, ARENA_HALF_W + wt * 0.5, wh * 0.5), 0.25, 0.52)
-        self._add_static_box("wall_s", (ARENA_LENGTH + wt * 2, wt, wh), (0.0, -(ARENA_HALF_W + wt * 0.5), wh * 0.5), 0.25, 0.52)
+        # North & South wooden boundary walls (low wood-vs-metal sliding friction, natural bounce)
+        self._add_static_box(
+            "wall_n",
+            (ARENA_LENGTH + wt * 2, wt, wh),
+            (0.0, ARENA_HALF_W + wt * 0.5, wh * 0.5),
+            0.09,
+            0.36,
+            wall_inward_normal=Vec3(0.0, -1.0, 0.0),
+        )
+        self._add_static_box(
+            "wall_s",
+            (ARENA_LENGTH + wt * 2, wt, wh),
+            (0.0, -(ARENA_HALF_W + wt * 0.5), wh * 0.5),
+            0.09,
+            0.36,
+            wall_inward_normal=Vec3(0.0, 1.0, 0.0),
+        )
 
-        # West (-X) & East (+X) end walls with 18" x 6" goal openings + recessed goal boxes
+        # West (-X) & East (+X) wooden end walls with strict 90-deg corners & 18" x 6" goal slots
         wing_len = ARENA_HALF_W - GOAL_HALF_W
         for tag, sign_x in (("w", -1.0), ("e", 1.0)):
             wx = sign_x * (ARENA_HALF_L + wt * 0.5)
             for y_sign in (-1.0, 1.0):
                 wy = y_sign * (GOAL_HALF_W + wing_len * 0.5)
-                self._add_static_box(f"end_{tag}_{y_sign}", (wt, wing_len, wh), (wx, wy, wh * 0.5), 0.25, 0.52)
+                self._add_static_box(
+                    f"end_{tag}_{y_sign}",
+                    (wt, wing_len, wh),
+                    (wx, wy, wh * 0.5),
+                    0.09,
+                    0.36,
+                    wall_inward_normal=Vec3(-sign_x, 0.0, 0.0),
+                )
 
             # Goal crossbar collider above 6 inches
             self._add_static_box(
@@ -562,6 +620,8 @@ class RoboSoccerPhysics:
         self._rear_foul_cd[0] = max(0.0, self._rear_foul_cd[0] - dt)
         self._rear_foul_cd[1] = max(0.0, self._rear_foul_cd[1] - dt)
         self._damage_cd = max(0.0, self._damage_cd - dt)
+        self._recoil_cd = max(0.0, self._recoil_cd - dt)
+        self._ball_spin_cd = max(0.0, self._ball_spin_cd - dt)
 
         # Snapshot pre-step velocities for clean impact-speed evaluation
         pre_vel_a = Vec3(self.bots[TEAM_A].body.getLinearVelocity())
@@ -571,6 +631,15 @@ class RoboSoccerPhysics:
         # Apply 4WD motor forces & lateral tire grip
         self.bots[TEAM_A].apply_drive(cmds[TEAM_A][0], cmds[TEAM_A][1], dt, drain_battery=drain_battery)
         self.bots[TEAM_B].apply_drive(cmds[TEAM_B][0], cmds[TEAM_B][1], dt, drain_battery=drain_battery)
+
+        # Subtle Magnus side-curve force from ball Z-spin (English)
+        b_vel = self.ball_body.getLinearVelocity()
+        b_ang = self.ball_body.getAngularVelocity()
+        if abs(b_ang.z) > 0.8 and math.hypot(b_vel.x, b_vel.y) > 0.25:
+            # F_magnus perpendicular to horizontal velocity proportional to omega_z x v
+            fx = -b_ang.z * b_vel.y * 0.012
+            fy = b_ang.z * b_vel.x * 0.012
+            self.ball_body.applyCentralForce(Vec3(fx, fy, 0.0))
 
         self.world.doPhysics(dt, PHYSICS_MAX_SUBSTEPS, PHYSICS_FIXED_DT)
 
@@ -582,7 +651,8 @@ class RoboSoccerPhysics:
             self.reset_ball_center()
 
         report = CollisionReport()
-        self._analyze_contacts(report, pre_vel_a, pre_vel_b, pre_ball_v, apply_damage)
+        report.bot_drift_intensity = [self.bots[TEAM_A].drift_intensity, self.bots[TEAM_B].drift_intensity]
+        self._analyze_contacts(report, pre_vel_a, pre_vel_b, pre_ball_v, dt, apply_damage)
         self._check_goals(report)
         return report
 
@@ -592,12 +662,13 @@ class RoboSoccerPhysics:
         pre_vel_a: Vec3,
         pre_vel_b: Vec3,
         pre_ball_v: Vec3,
+        dt: float,
         apply_damage: bool,
     ) -> None:
         bot_a = self.bots[TEAM_A]
         bot_b = self.bots[TEAM_B]
 
-        # 1. Bot-vs-Bot contact check
+        # 1. Bot-vs-Bot contact check (material recoil, off-center spin-outs, spark point, rear-hit fouls)
         res_bb = self.world.contactTestPair(bot_a.body, bot_b.body)
         if res_bb.getNumContacts() > 0:
             report.bots_in_contact = True
@@ -611,8 +682,38 @@ class RoboSoccerPhysics:
                 impact_spd = max(0.0, closing)
                 report.bot_collision_speed = impact_spd
 
+                # Exact 3D contact point & material flags for metal sparks / clang audio
+                try:
+                    mp = res_bb.getContact(0).getManifoldPoint()
+                    c_pt = Point3(mp.getPositionWorldOnA())
+                except Exception:
+                    c_pt = Point3((bot_a.np.getPos() + bot_b.np.getPos()) * 0.5)
+                report.bot_impact_pos = Point3(c_pt.x, c_pt.y, max(0.025, c_pt.z))
+                a_metal = bot_a.perf["is_metal"] > 0.5
+                b_metal = bot_b.perf["is_metal"] > 0.5
+                report.bot_impact_is_metal = a_metal or b_metal
+                report.bot_impact_both_metal = a_metal and b_metal
+
+                # Realistic mass-ratio elastic-inelastic recoil + off-center angular spin-out impulse
+                if impact_spd > 0.55 and self._recoil_cd <= 0.0:
+                    self._recoil_cd = 0.14
+                    m_a, m_b = bot_a.cfg.weight_kg, bot_b.cfg.weight_kg
+                    e_comb = math.sqrt(bot_a.perf["restitution"] * bot_b.perf["restitution"])
+                    # Reduced mass impulse along collision normal
+                    j_mag = (0.38 * e_comb * impact_spd) / ((1.0 / m_a) + (1.0 / m_b))
+                    j_vec = n_ab * j_mag
+                    bot_a.body.applyCentralImpulse(-j_vec)
+                    bot_b.body.applyCentralImpulse(j_vec)
+
+                    # Off-center glancing torque (r x J around Z) spins out clipped corners realistically
+                    ra = c_pt - bot_a.np.getPos()
+                    rb = c_pt - bot_b.np.getPos()
+                    tau_az = (ra.x * (-j_vec.y) - ra.y * (-j_vec.x)) * 0.65
+                    tau_bz = (rb.x * j_vec.y - rb.y * j_vec.x) * 0.65
+                    bot_a.body.applyTorqueImpulse(Vec3(0.0, 0.0, max(-0.55, min(0.55, tau_az))))
+                    bot_b.body.applyTorqueImpulse(Vec3(0.0, 0.0, max(-0.55, min(0.55, tau_bz))))
+
                 # Check rear-hit foul ("Hitting the bot from the back counts as a foul")
-                # Check if A hit B from behind, or B hit A from behind
                 fwd_a = bot_a.forward_vec()
                 fwd_b = bot_b.forward_vec()
                 fwd_a.z = 0.0
@@ -622,9 +723,7 @@ class RoboSoccerPhysics:
                 if fwd_b.lengthSquared() > 1e-4:
                     fwd_b.normalize()
 
-                # A is behind B if vector B->A aligns with -fwd_b, i.e. n_ab aligns with +fwd_b
                 a_behind_b = n_ab.dot(fwd_b) > 0.62 and fwd_a.dot(n_ab) > 0.45 and pre_vel_a.dot(n_ab) > 0.55
-                # B is behind A if vector A->B aligns with -fwd_a, i.e. (-n_ab) aligns with +fwd_a
                 b_behind_a = (-n_ab).dot(fwd_a) > 0.62 and fwd_b.dot(-n_ab) > 0.45 and pre_vel_b.dot(-n_ab) > 0.55
 
                 offender: Optional[int] = None
@@ -637,11 +736,9 @@ class RoboSoccerPhysics:
                 if apply_damage and impact_spd > 0.95 and self._damage_cd <= 0.0:
                     self._damage_cd = 0.22
                     base_dmg = (impact_spd - 0.85) * 8.2
-                    # Mass ratio transfers more shock to lighter bot
                     m_a, m_b = bot_a.cfg.weight_kg, bot_b.cfg.weight_kg
                     dmg_a = base_dmg * (m_b / (m_a + m_b)) * 1.45
                     dmg_b = base_dmg * (m_a / (m_a + m_b)) * 1.45
-                    # Rear hits deal heavier damage to exposed rear battery/wiring
                     if offender == TEAM_A:
                         dmg_b *= 1.85
                         dmg_a *= 0.60
@@ -655,38 +752,114 @@ class RoboSoccerPhysics:
                     self._rear_foul_cd[offender] = REAR_FOUL_COOLDOWN_SEC
                     report.rear_foul_offender = offender
                     victim = self.bots[1 - offender]
-                    # Page 10 DQ rule: reckless foul that permanently breaks opponent's structural integrity
                     if apply_damage and victim.integrity <= 0.01 and impact_spd >= RECKLESS_DQ_IMPACT_SPEED * 0.72:
                         report.rear_foul_reckless_dq = True
 
-        # 2. Bot-Ball contacts (for audio & 7-second simultaneous ball fight deadlock!)
+        # 2. Bot-Ball contacts (audio, 7s deadlock, AND off-center Z-spin English!)
         touch_a = self.world.contactTestPair(bot_a.body, self.ball_body).getNumContacts() > 0
         touch_b = self.world.contactTestPair(bot_b.body, self.ball_body).getNumContacts() > 0
 
-        # Also check proximity pinch around ball (brackets cradling ball against opponent)
         bp = self.ball_np.getPos()
         da = (bot_a.np.getPos() - bp).length()
         db = (bot_b.np.getPos() - bp).length()
         if (touch_a and touch_b) or (report.bots_in_contact and da < 0.24 and db < 0.24):
             report.both_pushing_ball = True
 
-        if touch_a:
-            report.ball_hit_speed = max(report.ball_hit_speed, (pre_vel_a - pre_ball_v).length())
-        if touch_b:
-            report.ball_hit_speed = max(report.ball_hit_speed, (pre_vel_b - pre_ball_v).length())
+        for touched, bot, pre_vb in ((touch_a, bot_a, pre_vel_a), (touch_b, bot_b, pre_vel_b)):
+            if not touched:
+                continue
+            hit_spd = (pre_vb - pre_ball_v).length()
+            report.ball_hit_speed = max(report.ball_hit_speed, hit_spd)
+            if hit_spd > 0.35 and self._ball_spin_cd <= 0.0:
+                self._ball_spin_cd = 0.06
+                # Off-center wedge/bracket contact imparts Z-axis side-spin (English) onto the ball
+                fwd = bot.forward_vec()
+                left = Vec3(-fwd.y, fwd.x, 0.0)
+                if left.lengthSquared() > 1e-4:
+                    left.normalize()
+                lat_off = (bp - bot.np.getPos()).dot(left)
+                bot_yaw = bot.body.getAngularVelocity().z
+                spin_kick = (-lat_off * hit_spd * 58.0) + (bot_yaw * 2.2)
+                cur_ang = self.ball_body.getAngularVelocity()
+                new_z = max(-22.0, min(22.0, cur_ang.z + spin_kick))
+                self.ball_body.setAngularVelocity(Vec3(cur_ang.x, cur_ang.y, new_z))
 
-        # 3. Hard wall hits (minor structural wear + wall thud sound)
+        # 2b. Ball spin-coupled wooden wall rebound (strict 90-degree corners preserved!)
+        b_post_v = self.ball_body.getLinearVelocity()
+        b_ang = self.ball_body.getAngularVelocity()
+        ball_near_wall = None
+        if abs(bp.y) > ARENA_HALF_W - BALL_RADIUS - 0.012:
+            ball_near_wall = Vec3(0.0, -1.0 if bp.y > 0 else 1.0, 0.0)
+        elif abs(bp.x) > ARENA_HALF_L - BALL_RADIUS - 0.012 and abs(bp.y) > GOAL_HALF_W:
+            ball_near_wall = Vec3(-1.0 if bp.x > 0 else 1.0, 0.0, 0.0)
+        if ball_near_wall is not None:
+            dv_ball = (pre_ball_v - b_post_v).length()
+            if dv_ball > 0.35:
+                report.ball_wall_hit_speed = dv_ball
+                # Convert part of ball Z-spin into tangential kick off the wooden wall
+                tang = Vec3(-ball_near_wall.y, ball_near_wall.x, 0.0)
+                kick = b_ang.z * BALL_RADIUS * 0.55
+                self.ball_body.setLinearVelocity(b_post_v + tang * kick)
+                self.ball_body.setAngularVelocity(Vec3(b_ang.x, b_ang.y, b_ang.z * 0.55))
+
+        # 3. Exact Metal-on-Wood Wall Sliding, Glancing Deflection, & Hard Wall Thuds
         for idx, bot in enumerate(self.bots):
-            p = bot.np.getPos()
-            near_wall = abs(p.x) > ARENA_HALF_L - 0.16 or abs(p.y) > ARENA_HALF_W - 0.16
-            if near_wall:
-                pre_v = pre_vel_a if idx == 0 else pre_vel_b
-                post_v = bot.body.getLinearVelocity()
-                dv = (pre_v - post_v).length()
-                if dv > 0.65:
-                    report.wall_hit_speeds[idx] = dv
-                    if apply_damage and dv > 1.55:
-                        bot.integrity = max(0.0, bot.integrity - (dv - 1.4) * 3.2)
+            pre_v = pre_vel_a if idx == 0 else pre_vel_b
+            post_v = bot.body.getLinearVelocity()
+
+            # Exact 3D contact test against every wooden boundary wall (detects wedge tips, flanks & corners!)
+            wall_n = None
+            for wall_body, inward_n in self.wall_normals:
+                if self.world.contactTestPair(bot.body, wall_body).getNumContacts() > 0:
+                    wall_n = inward_n
+                    break
+
+            bot.wall_contact_active = wall_n is not None
+            if wall_n is not None:
+                tang = Vec3(-wall_n.y, wall_n.x, 0.0)
+                pre_vn = pre_v.dot(-wall_n)       # Speed approaching wall (>0 = slamming into wall)
+                pre_vt = pre_v.dot(tang)          # Tangential speed along wooden wall
+                post_vt = post_v.dot(tang)
+                post_vn = post_v.dot(wall_n)      # Rebound speed away from wall
+
+                # Preserve metal-on-wood tangential glide when hitting at a glancing angle instead of snagging dead!
+                mu_wall = bot.perf["wall_friction"]
+                if abs(pre_vt) > 0.18:
+                    target_vt = pre_vt * max(0.70, 1.0 - mu_wall * 1.45 * dt * 12.0)
+                    if abs(post_vt) < abs(target_vt) and (post_vt * pre_vt >= -0.05):
+                        blended_vt = post_vt + (target_vt - post_vt) * 0.58
+                        # Natural crisp rebound away from wood proportional to material restitution
+                        rebound_vn = max(post_vn, pre_vn * bot.perf["restitution"] * 0.55) if pre_vn > 0.35 else post_vn
+                        new_v = tang * blended_vt + wall_n * rebound_vn + Vec3(0.0, 0.0, post_v.z)
+                        bot.body.setLinearVelocity(new_v)
+                        post_vt = blended_vt
+
+                # Glancing deflection yaw torque: metal nose hitting wood at an oblique angle aligns smoothly along the wall
+                fwd = bot.forward_vec()
+                fwd_h = Vec3(fwd.x, fwd.y, 0.0)
+                if fwd_h.lengthSquared() > 1e-4:
+                    fwd_h.normalize()
+                    into_wall = fwd_h.dot(-wall_n)
+                    along_wall = fwd_h.dot(tang)
+                    if 0.08 < into_wall < 0.90 and abs(along_wall) > 0.12:
+                        # Rotate nose away from wall toward tangential glide direction & preserve smooth metal-on-wood slide
+                        desired_tang = tang if along_wall >= 0 else -tang
+                        cross_z = fwd_h.x * desired_tang.y - fwd_h.y * desired_tang.x
+                        deflect_torque = cross_z * bot.cfg.weight_kg * (2.4 + 1.4 * abs(pre_vt))
+                        bot.body.applyTorque(Vec3(0.0, 0.0, deflect_torque))
+                        # Project forward drive along wooden boundary minus material sliding friction
+                        glide_boost = (1.0 - mu_wall * 3.0) * bot.cfg.weight_kg * 5.2
+                        bot.body.applyCentralForce(desired_tang * glide_boost)
+
+                # Record sliding speed for continuous wood-scrape sound
+                report.wall_slide_speeds[idx] = abs(post_vt)
+
+                # Hard normal wall slam -> wooden thud audio + minor structural wear
+                normal_dv = max(0.0, pre_vn + max(0.0, post_vn))
+                if normal_dv > 0.55:
+                    report.wall_hit_speeds[idx] = normal_dv
+                    if apply_damage and normal_dv > 1.55:
+                        bot.integrity = max(0.0, bot.integrity - (normal_dv - 1.45) * 3.0)
 
     def _check_goals(self, report: CollisionReport) -> None:
         bp = self.ball_np.getPos()

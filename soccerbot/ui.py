@@ -20,9 +20,11 @@ from .ai import AI_DIFFICULTIES, AI_PLAYSTYLES
 from .bot_config import (
     BRACKET_LABELS,
     BRACKET_SHAPES,
+    CHASSIS_MATERIALS,
     COLOR_PALETTE,
     GAMEPAD_MODE_LABELS,
     GAMEPAD_MODES,
+    MATERIAL_LABELS,
     BotConfig,
     load_all_presets,
     save_bot_preset,
@@ -192,6 +194,8 @@ class GameUI:
         self.ai_playstyle: str = "U-Cradle Striker"
         self.enable_warmup: bool = False
         self.enable_replay: bool = True
+        self.half_duration_sec: float = 150.0    # 60s (Short) | 150s (Standard) | 300s (Long)
+        self.enable_fouls: bool = True           # True (Official) | False (Arcade)
         self.prompt_mode: str = "auto"           # "auto" | "xbox" | "playstation"
 
         # Garage editing state
@@ -285,58 +289,69 @@ class GameUI:
             frameSize=(-0.82, 0.82, -0.92, 0.92),
             pos=(-0.48, 0, 0.0),
         )
-        _lbl(panel, "ROBO SOCCER 3D", (0, 0, 0.80), scale=0.078, fg=COL_GOLD)
-        _lbl(panel, "COMPETITION BOT SIMULATOR", (0, 0, 0.71), scale=0.040, fg=COL_MUTED)
+        _lbl(panel, "ROBO SOCCER 3D", (0, 0, 0.82), scale=0.074, fg=COL_GOLD)
+        _lbl(panel, "COMPETITION BOT SIMULATOR", (0, 0, 0.74), scale=0.036, fg=COL_MUTED)
 
         mode_labels = {"vs_ai": "1P vs AI", "local_2p": "Local 2P (Same PC)", "freeplay": "Practice / Freeplay"}
-        _lbl(panel, "MATCH MODE", (-0.72, 0, 0.60), scale=0.034, fg=COL_MUTED, align=TextNode.ALeft)
-        self._mode_btn = _btn(panel, f"<  {mode_labels[self.game_mode]}  >", (0.0, 0, 0.51), self._cycle_mode, scale=0.044, width=28.0)
+        _lbl(panel, "MATCH MODE", (-0.72, 0, 0.64), scale=0.032, fg=COL_MUTED, align=TextNode.ALeft)
+        self._mode_btn = _btn(panel, f"<  {mode_labels[self.game_mode]}  >", (0.0, 0, 0.56), self._cycle_mode, scale=0.041, width=30.0)
 
-        _lbl(panel, "AI OPPONENT", (-0.72, 0, 0.40), scale=0.034, fg=COL_MUTED, align=TextNode.ALeft)
-        self._diff_btn = _btn(panel, f"Tier: {self.ai_difficulty}", (-0.37, 0, 0.31), self._cycle_diff, scale=0.039, width=17.0)
-        self._style_btn = _btn(panel, f"Style: {self.ai_playstyle}", (0.28, 0, 0.31), self._cycle_style, scale=0.036, width=22.5)
+        _lbl(panel, "AI & RULES", (-0.72, 0, 0.46), scale=0.032, fg=COL_MUTED, align=TextNode.ALeft)
+        self._diff_btn = _btn(panel, f"Tier: {self.ai_difficulty}", (-0.37, 0, 0.38), self._cycle_diff, scale=0.036, width=18.5)
+        self._style_btn = _btn(panel, f"Style: {self.ai_playstyle}", (0.29, 0, 0.38), self._cycle_style, scale=0.034, width=23.5)
 
-        self._warmup_btn = _btn(panel, f"3-Min Warm-Up: {'ON' if self.enable_warmup else 'OFF'}", (-0.37, 0, 0.19), self._toggle_warmup, scale=0.036, width=18.5)
-        self._replay_btn = _btn(panel, f"Slow-Mo Replay: {'ON' if self.enable_replay else 'OFF'}", (0.35, 0, 0.19), self._toggle_replay, scale=0.036, width=19.0)
+        half_lbl = {60.0: "1:00 (Short)", 150.0: "2:30 (Std)", 300.0: "5:00 (Long)"}.get(self.half_duration_sec, "2:30 (Std)")
+        self._half_btn = _btn(panel, f"Half: {half_lbl}", (-0.37, 0, 0.27), self._cycle_half_length, scale=0.035, width=19.0)
+        self._fouls_btn = _btn(
+            panel,
+            f"Fouls & DQ: {'Official' if self.enable_fouls else 'Arcade OFF'}",
+            (0.35, 0, 0.27),
+            self._toggle_fouls,
+            scale=0.035,
+            width=19.5,
+        )
+
+        self._warmup_btn = _btn(panel, f"3-Min Warm-Up: {'ON' if self.enable_warmup else 'OFF'}", (-0.37, 0, 0.16), self._toggle_warmup, scale=0.035, width=19.0)
+        self._replay_btn = _btn(panel, f"Slow-Mo Replay: {'ON' if self.enable_replay else 'OFF'}", (0.35, 0, 0.16), self._toggle_replay, scale=0.035, width=19.5)
 
         p_lbl = {"auto": f"Auto ({g['label']})", "xbox": "Xbox", "playstation": "PlayStation"}[self.prompt_mode]
         self._prompt_btn = _btn(
             panel,
             f"Controller Prompts: {p_lbl}",
-            (0.0, 0, 0.08),
+            (0.0, 0, 0.05),
             self._cycle_prompt_mode,
-            scale=0.036,
-            width=36.0,
+            scale=0.035,
+            width=37.0,
         )
 
-        _lbl(panel, "COMPETING BOTS (25x25x20cm | <=3kg | 12-24V)", (0, 0, -0.04), scale=0.031, fg=COL_GOLD)
+        _lbl(panel, "COMPETING BOTS (25x25x20cm | <=3kg | 12-24V)", (0, 0, -0.06), scale=0.030, fg=COL_GOLD)
         col_a = (0.14, 0.28, 0.56, 0.95)
         col_b = (0.12, 0.42, 0.24, 0.95)
         btn_ga = _btn(
             panel,
-            f"TEAM A GARAGE: {cfg_a.name} ({cfg_a.voltage_v:.0f}V, {cfg_a.weight_kg:.1f}kg)",
-            (0.0, 0, -0.14),
+            f"TEAM A: {cfg_a.name} ({cfg_a.material.title()}, {cfg_a.voltage_v:.0f}V)",
+            (0.0, 0, -0.15),
             self.cb["open_garage"],
             extra_args=[TEAM_A, "menu"],
-            scale=0.036,
-            width=38.0,
+            scale=0.035,
+            width=39.0,
             color=col_a,
         )
         btn_gb = _btn(
             panel,
-            f"TEAM B GARAGE: {cfg_b.name} ({cfg_b.voltage_v:.0f}V, {cfg_b.weight_kg:.1f}kg)",
-            (0.0, 0, -0.25),
+            f"TEAM B: {cfg_b.name} ({cfg_b.material.title()}, {cfg_b.voltage_v:.0f}V)",
+            (0.0, 0, -0.26),
             self.cb["open_garage"],
             extra_args=[TEAM_B, "menu"],
-            scale=0.036,
-            width=38.0,
+            scale=0.035,
+            width=39.0,
             color=col_b,
         )
 
-        btn_start = _btn(panel, "START MATCH", (0.0, 0, -0.43), self.cb["start_match"], scale=0.060, width=19.5, color=COL_BTN_ACCENT)
-        btn_quit = _btn(panel, "QUIT", (0.0, 0, -0.58), self.cb["quit"], scale=0.042, width=14.0, color=COL_BTN_WARN)
+        btn_start = _btn(panel, "START MATCH", (0.0, 0, -0.44), self.cb["start_match"], scale=0.058, width=20.0, color=COL_BTN_ACCENT)
+        btn_quit = _btn(panel, "QUIT", (0.0, 0, -0.59), self.cb["quit"], scale=0.041, width=14.0, color=COL_BTN_WARN)
 
-        self._menu_footer = _lbl(panel, "", (0.0, 0, -0.75), scale=0.029, fg=COL_MUTED)
+        self._menu_footer = _lbl(panel, "", (0.0, 0, -0.76), scale=0.029, fg=COL_MUTED)
         self.refresh_prompt_hints()
 
         self.nav.set_items(
@@ -344,6 +359,8 @@ class GameUI:
                 NavItem(self._mode_btn, "button", COL_BTN, self._cycle_mode, lambda: self._cycle_mode(-1), lambda: self._cycle_mode(1)),
                 NavItem(self._diff_btn, "button", COL_BTN, self._cycle_diff, lambda: self._cycle_diff(-1), lambda: self._cycle_diff(1)),
                 NavItem(self._style_btn, "button", COL_BTN, self._cycle_style, lambda: self._cycle_style(-1), lambda: self._cycle_style(1)),
+                NavItem(self._half_btn, "button", COL_BTN, self._cycle_half_length, lambda: self._cycle_half_length(-1), lambda: self._cycle_half_length(1)),
+                NavItem(self._fouls_btn, "button", COL_BTN, self._toggle_fouls, self._toggle_fouls, self._toggle_fouls),
                 NavItem(self._warmup_btn, "button", COL_BTN, self._toggle_warmup, self._toggle_warmup, self._toggle_warmup),
                 NavItem(self._replay_btn, "button", COL_BTN, self._toggle_replay, self._toggle_replay, self._toggle_replay),
                 NavItem(self._prompt_btn, "button", COL_BTN, self._cycle_prompt_mode, lambda: self._cycle_prompt_mode(-1), lambda: self._cycle_prompt_mode(1)),
@@ -352,7 +369,7 @@ class GameUI:
                 NavItem(btn_start, "button", COL_BTN_ACCENT, self.cb["start_match"]),
                 NavItem(btn_quit, "button", COL_BTN_WARN, self.cb["quit"]),
             ],
-            default_index=8,  # Focus START MATCH by default!
+            default_index=10,  # Focus START MATCH by default!
         )
 
     def _cycle_mode(self, step: int = 1) -> None:
@@ -374,6 +391,17 @@ class GameUI:
     def _toggle_warmup(self) -> None:
         self.enable_warmup = not self.enable_warmup
         self._warmup_btn["text"] = f"3-Min Warm-Up: {'ON' if self.enable_warmup else 'OFF'}"
+
+    def _cycle_half_length(self, step: int = 1) -> None:
+        order = [60.0, 150.0, 300.0]
+        cur = order.index(self.half_duration_sec) if self.half_duration_sec in order else 1
+        self.half_duration_sec = order[(cur + step) % len(order)]
+        labels = {60.0: "1:00 (Short)", 150.0: "2:30 (Std)", 300.0: "5:00 (Long)"}
+        self._half_btn["text"] = f"Half: {labels[self.half_duration_sec]}"
+
+    def _toggle_fouls(self) -> None:
+        self.enable_fouls = not self.enable_fouls
+        self._fouls_btn["text"] = f"Fouls & DQ: {'Official' if self.enable_fouls else 'Arcade OFF'}"
 
     def _toggle_replay(self) -> None:
         self.enable_replay = not self.enable_replay
@@ -434,26 +462,35 @@ class GameUI:
         self._garage_widgets["name_entry"] = name_entry
         save_btn = _btn(panel, "SAVE JSON", (0.57, 0, 0.66), self._save_current_preset, scale=0.033, width=10.5, color=COL_BTN_ACCENT)
 
-        bracket_btn = _btn(panel, f"Bracket: {BRACKET_LABELS[self.garage_cfg.bracket_shape]}", (-0.32, 0, 0.54), self._cycle_bracket, scale=0.035, width=24.5)
-        color_btn = _btn(panel, f"Paint: {self.garage_cfg.color_name}", (0.42, 0, 0.54), self._cycle_color, scale=0.034, width=18.0)
+        bracket_btn = _btn(panel, f"Bracket: {BRACKET_LABELS[self.garage_cfg.bracket_shape]}", (-0.34, 0, 0.56), self._cycle_bracket, scale=0.033, width=25.0)
+        color_btn = _btn(panel, f"Paint: {self.garage_cfg.color_name}", (0.42, 0, 0.56), self._cycle_color, scale=0.032, width=19.0)
+        mat_btn = _btn(
+            panel,
+            f"Material: {MATERIAL_LABELS[self.garage_cfg.material]}",
+            (0.0, 0, 0.465),
+            self._cycle_material,
+            scale=0.033,
+            width=41.5,
+        )
         gp_btn = _btn(
             panel,
             f"Gamepad: {GAMEPAD_MODE_LABELS[self.garage_cfg.gamepad_mode]}",
-            (0.0, 0, 0.43),
+            (0.0, 0, 0.37),
             self._cycle_gamepad_mode,
-            scale=0.034,
-            width=40.0,
+            scale=0.032,
+            width=42.5,
         )
         ctrl_btn = _btn(
             panel,
             f"Keyboard: {'RC Throttle+Steer' if self.garage_cfg.control_mode == 'rc' else 'Tank-Drive (Dual Track)'}",
-            (0.0, 0, 0.33),
+            (0.0, 0, 0.28),
             self._toggle_ctrl_mode,
-            scale=0.034,
-            width=40.0,
+            scale=0.032,
+            width=42.5,
         )
         self._garage_widgets["bracket_btn"] = bracket_btn
         self._garage_widgets["color_btn"] = color_btn
+        self._garage_widgets["mat_btn"] = mat_btn
         self._garage_widgets["gp_btn"] = gp_btn
         self._garage_widgets["ctrl_btn"] = ctrl_btn
 
@@ -462,16 +499,17 @@ class GameUI:
             NavItem(save_btn, "button", COL_BTN_ACCENT, self._save_current_preset),
             NavItem(bracket_btn, "button", COL_BTN, self._cycle_bracket, lambda: self._cycle_bracket(-1), lambda: self._cycle_bracket(1)),
             NavItem(color_btn, "button", COL_BTN, self._cycle_color, lambda: self._cycle_color(-1), lambda: self._cycle_color(1)),
+            NavItem(mat_btn, "button", COL_BTN, self._cycle_material, lambda: self._cycle_material(-1), lambda: self._cycle_material(1)),
             NavItem(gp_btn, "button", COL_BTN, self._cycle_gamepad_mode, lambda: self._cycle_gamepad_mode(-1), lambda: self._cycle_gamepad_mode(1)),
             NavItem(ctrl_btn, "button", COL_BTN, self._toggle_ctrl_mode, self._toggle_ctrl_mode, self._toggle_ctrl_mode),
         ]
 
         sliders = [
-            ("bracket_height_cm", "Wedge / Bracket Height (2.5-14cm)", 2.5, 14.0, 0.3, 0.21, "{:.1f} cm"),
-            ("pocket_depth_cm", "Inward Ball Pocket Depth (0-6cm)", 0.0, 6.0, 0.2, 0.10, "{:.1f} cm"),
-            ("weight_kg", "Total Weight (<=3.0kg)", 1.2, 3.0, 0.05, -0.01, "{:.2f} kg"),
-            ("voltage_v", "Motor Voltage (12-24V)", 12.0, 24.0, 0.5, -0.12, "{:.1f} V"),
-            ("tire_grip", "Tire Rubber Grip", 0.50, 1.00, 0.02, -0.23, "{:.0%}"),
+            ("bracket_height_cm", "Wedge / Bracket Height (2.5-14cm)", 2.5, 14.0, 0.3, 0.17, "{:.1f} cm"),
+            ("pocket_depth_cm", "Inward Ball Pocket Depth (0-6cm)", 0.0, 6.0, 0.2, 0.065, "{:.1f} cm"),
+            ("weight_kg", "Total Weight (<=3.0kg)", 1.2, 3.0, 0.05, -0.04, "{:.2f} kg"),
+            ("voltage_v", "Motor Voltage (12-24V)", 12.0, 24.0, 0.5, -0.145, "{:.1f} V"),
+            ("tire_grip", "Tire Rubber Grip", 0.50, 1.00, 0.02, -0.25, "{:.0%}"),
         ]
         self._suppress_slider_cb = True
         for field_name, label, vmin, vmax, step, ypos, fmt in sliders:
@@ -622,6 +660,12 @@ class GameUI:
         self._garage_widgets["color_btn"]["text"] = f"Paint: {self.garage_cfg.color_name}"
         self._refresh_garage_readout()
 
+    def _cycle_material(self, step: int = 1) -> None:
+        cur = CHASSIS_MATERIALS.index(self.garage_cfg.material) if self.garage_cfg.material in CHASSIS_MATERIALS else 0
+        self.garage_cfg.material = CHASSIS_MATERIALS[(cur + step) % len(CHASSIS_MATERIALS)]
+        self._garage_widgets["mat_btn"]["text"] = f"Material: {MATERIAL_LABELS[self.garage_cfg.material]}"
+        self._refresh_garage_readout()
+
     def _cycle_gamepad_mode(self, step: int = 1) -> None:
         i = (GAMEPAD_MODES.index(self.garage_cfg.gamepad_mode) + step) % len(GAMEPAD_MODES)
         self.garage_cfg.gamepad_mode = GAMEPAD_MODES[i]
@@ -638,6 +682,7 @@ class GameUI:
         self._garage_widgets["name_entry"].enterText(self.garage_cfg.name)
         self._garage_widgets["bracket_btn"]["text"] = f"Bracket: {BRACKET_LABELS[self.garage_cfg.bracket_shape]}"
         self._garage_widgets["color_btn"]["text"] = f"Paint: {self.garage_cfg.color_name}"
+        self._garage_widgets["mat_btn"]["text"] = f"Material: {MATERIAL_LABELS[self.garage_cfg.material]}"
         self._garage_widgets["gp_btn"]["text"] = f"Gamepad: {GAMEPAD_MODE_LABELS[self.garage_cfg.gamepad_mode]}"
         fmts = {
             "bracket_height_cm": "{:.1f} cm",
