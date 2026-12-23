@@ -316,9 +316,23 @@ class MatchReferee:
                 self.flip_timers = [0.0, 0.0]
                 self.phase = self.PHASE_GOAL_CELEBRATION
                 self.phase_timer = 1.25
+                # Color the goal callout with the scoring bot's paint color (lifted for dark-banner readability)
+                r, g, b = physics.bots[scorer].cfg.rgb()
+                peak = max(r, g, b, 0.01)
+                if peak < 0.30:
+                    # Very dark finishes (e.g., Stealth Carbon) lift to crisp bright metallic silver-tint
+                    goal_col = (min(1.0, r + 0.58), min(1.0, g + 0.60), min(1.0, b + 0.64), 1.0)
+                else:
+                    boost = max(1.0, 0.98 / peak)
+                    goal_col = (
+                        min(1.0, r * boost * 0.88 + 0.12),
+                        min(1.0, g * boost * 0.88 + 0.12),
+                        min(1.0, b * boost * 0.88 + 0.12),
+                        1.0,
+                    )
                 self.set_callout(
                     f"GOAL!! {self.teams[scorer].name} (+{POINTS_PER_GOAL} PTS)",
-                    (0.22, 0.98, 0.45, 1.0),
+                    goal_col,
                     2.6,
                 )
                 self.audio_events.append("goal_horn")

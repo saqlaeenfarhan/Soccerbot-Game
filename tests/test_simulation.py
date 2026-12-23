@@ -575,6 +575,25 @@ class TestRoboSoccerRulesAndPhysics(unittest.TestCase):
         self.assertTrue(ring.isHidden())
         vis_root.removeNode()
 
+        # 7. Goal scored callout uses scoring bot's paint color
+        col_phys = RoboSoccerPhysics(
+            root,
+            BotConfig(name="BlueBot", color_name="Cobalt Blue"),
+            BotConfig(name="RedBot", color_name="Crimson Red"),
+        )
+        col_ref = MatchReferee("BlueBot", "RedBot", freeplay=False, enable_warmup=False, enable_replay=False)
+        col_ref.phase = MatchReferee.PHASE_PLAYING
+        col_ref.update(0.05, col_phys, CollisionReport(goal_scored_by=TEAM_A))
+        r, g, b, _ = col_ref.callout_color
+        self.assertGreater(b, r)
+        self.assertGreater(b, g)
+        col_ref.phase = MatchReferee.PHASE_PLAYING
+        col_ref.update(0.05, col_phys, CollisionReport(goal_scored_by=TEAM_B))
+        r2, g2, b2, _ = col_ref.callout_color
+        self.assertGreater(r2, g2)
+        self.assertGreater(r2, b2)
+        col_phys.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
