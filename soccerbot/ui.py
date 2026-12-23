@@ -1046,6 +1046,7 @@ class GameUI:
         self._hud.clear()
 
         sb = DirectFrame(parent=root, frameColor=COL_BG, frameSize=(-0.64, 0.64, -0.112, 0.112), pos=(0, 0, 0.872))
+        self._hud["scoreboard"] = sb
         _bar(sb, -0.64, -0.22, 0.107, thickness=0.010, color=COL_TEAM_A)
         _bar(sb, -0.22, 0.22, 0.107, thickness=0.010, color=COL_GOLD)
         _bar(sb, 0.22, 0.64, 0.107, thickness=0.010, color=COL_TEAM_B)
@@ -1109,15 +1110,25 @@ class GameUI:
     ) -> None:
         if self.hud_root is None:
             return
-        # In Goalpost Eye-Level mode, dock telemetry cards to top-left/top-right empty floor
-        # so the entire near side wall and both near corners stay 100% unobstructed!
-        if "card_0" in self._hud and "card_1" in self._hud:
+        # In Goalpost Eye-Level mode, dock scoreboard & telemetry cards to the empty left/right
+        # floor margins so BOTH the opponent's goal (top center) and your own wall (bottom) stay 100% clear!
+        if "card_0" in self._hud and "card_1" in self._hud and "scoreboard" in self._hud:
             if cam_name == "Goalpost Eye-Level":
-                self._hud["card_0"].setPos(-1.35, 0, 0.81)
-                self._hud["card_1"].setPos(1.35, 0, 0.81)
+                self._hud["scoreboard"].setPos(-1.33, 0, 0.895)
+                self._hud["scoreboard"].setScale(0.68)
+                self._hud["card_0"].setPos(-1.36, 0, 0.645)
+                self._hud["card_0"].setScale(0.88)
+                self._hud["card_1"].setPos(1.36, 0, 0.835)
+                self._hud["card_1"].setScale(0.88)
+                self._hud["callout_bg"].setPos(0, 0, 0.58)
             else:
+                self._hud["scoreboard"].setPos(0, 0, 0.872)
+                self._hud["scoreboard"].setScale(1.0)
                 self._hud["card_0"].setPos(-0.92, 0, -0.755)
+                self._hud["card_0"].setScale(1.0)
                 self._hud["card_1"].setPos(0.92, 0, -0.755)
+                self._hud["card_1"].setScale(1.0)
+                self._hud["callout_bg"].setPos(0, 0, 0.695)
         g = self._glyphs()
         self._hud["score_a"]["text"] = str(ref.teams[TEAM_A].score)
         self._hud["score_b"]["text"] = str(ref.teams[TEAM_B].score)
