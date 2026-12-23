@@ -542,6 +542,29 @@ class TestRoboSoccerRulesAndPhysics(unittest.TestCase):
             self.assertLess(abs(bp.y), 1.25)
         phys.cleanup()
 
+        # 5. InputManager must NOT overwrite ShowBase's "window-event" handler (window X close must exit!)
+        from soccerbot.controls import InputManager
+
+        class _FakeBase:
+            def __init__(self) -> None:
+                self.accepted = {}
+
+            def accept(self, ev, fn, extraArgs=None) -> None:
+                self.accepted[ev] = fn
+
+            def devices(self):
+                return None
+
+        fake_base = _FakeBase()
+        fake_base.devices = None
+        mgr = InputManager(fake_base)
+        self.assertNotIn(
+            "window-event",
+            fake_base.accepted,
+            "InputManager must listen on its own DirectObject so ShowBase.windowEvent (close X) stays intact",
+        )
+        mgr._win_listener.ignoreAll()
+
 
 if __name__ == "__main__":
     unittest.main()

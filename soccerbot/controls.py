@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
 
+from direct.showbase.DirectObject import DirectObject
 from panda3d.core import InputDevice
 
 PROMPT_GLYPHS: Dict[str, Dict[str, str]] = {
@@ -163,8 +164,10 @@ class InputManager:
             self.base.accept(f"{k}-up", self._on_key, [k, False])
         # Also detect mouse clicks / general UI keyboard activity as keyboard-mouse usage
         self.base.accept("mouse1", self.mark_keyboard_used)
-        # Clear held keys if the OS window loses focus (prevents stuck drive keys after Alt-Tab)
-        self.base.accept("window-event", self._on_window_event)
+        # Clear held keys if the OS window loses focus (use a separate DirectObject so we
+        # NEVER overwrite ShowBase's own "window-event" close/resize handler!)
+        self._win_listener = DirectObject()
+        self._win_listener.accept("window-event", self._on_window_event)
 
     def _on_window_event(self, win) -> None:
         try:
