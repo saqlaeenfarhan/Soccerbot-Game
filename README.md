@@ -19,16 +19,14 @@ A 3D Python desktop simulator built with **Panda3D** and 3D rigid-body physics, 
 
 ## Running the Simulator
 
+### Windows (One-Click)
+Double-click **`play.bat`** — on the first run it automatically creates `.venv`, installs `panda3d`, `numpy`, and `pillow` (requires Python 3.10–3.13), and launches the game.
+
+### Manual Setup (Any OS)
 ```powershell
-# Using the pre-configured virtual environment
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe run.py
-```
-
-Or install into any Python 3.11+ environment:
-
-```powershell
-pip install -r requirements.txt
-python run.py
 ```
 
 ## Controls
