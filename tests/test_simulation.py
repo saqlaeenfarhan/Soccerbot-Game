@@ -433,6 +433,59 @@ class TestRoboSoccerRulesAndPhysics(unittest.TestCase):
         fx.cleanup()
         phys.cleanup()
 
+    def test_compact_bot_and_low_fps_angular_stability_and_repair_guard(self) -> None:
+        """Compact extreme-min bots and low-FPS steps stay planted with zero angular oscillation."""
+        root = NodePath("stability_test")
+        profiles = [
+            BotConfig(
+                bracket_shape=shape,
+                chassis_length_cm=12.0,
+                chassis_width_cm=14.0,
+                chassis_height_cm=6.5,
+                wheel_diameter_cm=4.5,
+                weight_kg=1.2,
+                voltage_v=12.0,
+            ).clamped()
+            for shape in ("wedge", "u_cradle", "v_scoop", "bumper")
+        ]
+        profiles.append(
+            BotConfig(
+                bracket_shape="bumper",
+                chassis_length_cm=12.0,
+                chassis_width_cm=14.0,
+                chassis_height_cm=6.5,
+                wheel_diameter_cm=8.5,
+                bracket_height_cm=14.0,
+                weight_kg=1.2,
+                voltage_v=24.0,
+            ).clamped()
+        )
+        for dt in (1.0 / 60.0, 1.0 / 20.0):
+            for cfg in profiles:
+                phys = RoboSoccerPhysics(root, cfg, BotConfig())
+                phys.ball_np.setPos(0.0, -0.7, 0.04)
+                phys.bots[TEAM_B].reset_pose(Point3(0.95, -0.7, 0.035), 180.0)
+                start_x = phys.bots[TEAM_A].np.getX()
+                for _ in range(35):
+                    phys.step(dt, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+                    up_z = phys.bots[TEAM_A].up_vec().z
+                    z_pos = phys.bots[TEAM_A].np.getZ()
+                    self.assertGreater(up_z, 0.90, f"Bot tipped ({cfg.bracket_shape}, dt={dt}, up_z={up_z:.3f})")
+                    self.assertLess(z_pos, 0.16, f"Bot launched ({cfg.bracket_shape}, dt={dt}, z={z_pos:.3f})")
+                self.assertGreater(phys.bots[TEAM_A].np.getX(), start_x + 0.3)
+                phys.cleanup()
+
+        # Repair timeout refuses zero-damage full-battery calls (prevents free kickoff reset exploit)
+        phys = RoboSoccerPhysics(root, BotConfig(), BotConfig())
+        ref = MatchReferee("A", "B", freeplay=False, enable_warmup=False)
+        ref.phase = MatchReferee.PHASE_PLAYING
+        self.assertFalse(ref.start_repair_timeout(TEAM_A, phys))
+        self.assertEqual(ref.phase, MatchReferee.PHASE_PLAYING)
+        phys.bots[TEAM_A].integrity = max(0.0, phys.bots[TEAM_A].integrity - 15.0)
+        self.assertTrue(ref.start_repair_timeout(TEAM_A, phys))
+        self.assertEqual(ref.phase, MatchReferee.PHASE_REPAIR)
+        phys.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

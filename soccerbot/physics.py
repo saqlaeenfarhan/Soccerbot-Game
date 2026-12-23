@@ -426,22 +426,35 @@ class BotPhysicsState:
         lat_force = max(-max_lat, min(max_lat, lat_force))
         self.body.applyCentralForce(lat_h * lat_force)
 
-        # Skid-steer yaw torque (relax passive yaw-hold when gliding off a wall so glancing deflection feels natural!)
+        # Skid-steer yaw torque (inertia- & dt-bounded so compact bots & low FPS stay rock-solid)
+        eff_dt = max(dt, 1.0 / 240.0)
+        inertia = self.body.getInertia()
+        i_z = max(0.002, float(inertia.z))
+        i_tilt = max(0.0015, min(float(inertia.x), float(inertia.y)))
+
         ang_vel = self.body.getAngularVelocity()
         max_yaw_rate = (5.8 + 2.4 * ((self.cfg.voltage_v - 12.0) / 12.0)) * max(0.2, power)
         target_yaw = steer * max_yaw_rate
         yaw_gain = 0.16 if (self.wall_contact_active and abs(steer) < 0.12) else 0.48
-        yaw_torque = (target_yaw - ang_vel.z) * self.perf["turn_torque"] * yaw_gain
+        raw_yaw_k = self.perf["turn_torque"] * yaw_gain
+        safe_yaw_k = min(raw_yaw_k, 0.65 * i_z / eff_dt)
+        yaw_torque = (target_yaw - ang_vel.z) * safe_yaw_k
         yaw_torque = max(-self.perf["turn_torque"], min(self.perf["turn_torque"], yaw_torque))
         self.body.applyTorque(Vec3(0.0, 0.0, yaw_torque))
 
-        # Strong level-ride pitch/roll stabilization so bots stay planted & never vault/jump over opponents
+        # Strong level-ride pitch/roll stabilization bounded by inertia & dt (prevents Euler over-damping!)
         up = self.up_vec()
         if up.z > 0.65:
             tilt_axis = up.cross(Vec3(0, 0, 1))
-            self.body.applyTorque(tilt_axis * (self.cfg.weight_kg * 4.2))
-            # Dampen horizontal pitch/roll angular velocity (X & Y axes) while preserving free Z-yaw
-            self.body.applyTorque(Vec3(-ang_vel.x * self.cfg.weight_kg * 0.65, -ang_vel.y * self.cfg.weight_kg * 0.65, 0.0))
+            k_p = min(self.cfg.weight_kg * 4.2, 0.35 * i_tilt / (eff_dt * eff_dt))
+            k_d = min(self.cfg.weight_kg * 0.65, 0.55 * i_tilt / eff_dt)
+            self.body.applyTorque(
+                Vec3(
+                    tilt_axis.x * k_p - ang_vel.x * k_d,
+                    tilt_axis.y * k_p - ang_vel.y * k_d,
+                    0.0,
+                )
+            )
             # Clamp spurious upward launch velocity so wedge clashes push horizontally instead of jumping
             if vel.z > 0.22:
                 self.body.setLinearVelocity(Vec3(vel.x, vel.y, 0.22))

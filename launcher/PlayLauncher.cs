@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Play Robo Soccer")]
@@ -46,18 +48,12 @@ namespace RoboSoccerLauncher
                 return 1;
             }
 
-            string venvPython = Path.Combine(baseDir, ".venv", "Scripts", "python.exe");
-            string sitePackages = Path.Combine(baseDir, ".venv", "Lib", "site-packages");
-            bool depsReady =
-                File.Exists(venvPython) &&
-                Directory.Exists(Path.Combine(sitePackages, "panda3d")) &&
-                Directory.Exists(Path.Combine(sitePackages, "direct")) &&
-                Directory.Exists(Path.Combine(sitePackages, "numpy")) &&
-                Directory.Exists(Path.Combine(sitePackages, "PIL"));
+            string venvDir = Path.Combine(baseDir, ".venv");
+            string venvPython = Path.Combine(venvDir, "Scripts", "python.exe");
 
-            if (!depsReady)
+            if (!IsVenvReadyFast(venvDir, venvPython))
             {
-                if (!RunFirstTimeSetup(baseDir, venvPython))
+                if (!RunFirstTimeSetup(baseDir, venvDir, venvPython))
                 {
                     return 1;
                 }
@@ -66,14 +62,83 @@ namespace RoboSoccerLauncher
             return LaunchGame(baseDir, venvPython, runPy);
         }
 
-        private static bool RunFirstTimeSetup(string baseDir, string venvPython)
+        private static bool IsVenvReadyFast(string venvDir, string venvPython)
+        {
+            if (!File.Exists(venvPython))
+            {
+                return false;
+            }
+
+            // Detect a moved or copied .venv whose base Python installation is missing
+            string cfgPath = Path.Combine(venvDir, "pyvenv.cfg");
+            if (File.Exists(cfgPath))
+            {
+                try
+                {
+                    foreach (string raw in File.ReadAllLines(cfgPath))
+                    {
+                        string line = raw.Trim();
+                        if (line.StartsWith("home", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int eq = line.IndexOf('=');
+                            if (eq > 0)
+                            {
+                                string homeDir = line.Substring(eq + 1).Trim();
+                                if (!Directory.Exists(homeDir))
+                                {
+                                    return false;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            string sitePackages = Path.Combine(venvDir, "Lib", "site-packages");
+            return
+                Directory.Exists(Path.Combine(sitePackages, "panda3d")) &&
+                Directory.Exists(Path.Combine(sitePackages, "direct")) &&
+                Directory.Exists(Path.Combine(sitePackages, "numpy")) &&
+                Directory.Exists(Path.Combine(sitePackages, "PIL"));
+        }
+
+        private static bool IsSupportedPython(string fileName, string prefixArgs, string workDir)
+        {
+            string args = string.IsNullOrEmpty(prefixArgs)
+                ? "--version"
+                : prefixArgs + " --version";
+            string output;
+            int code = RunSilent(fileName, args, workDir, out output);
+            if (code != 0 || string.IsNullOrWhiteSpace(output))
+            {
+                return false;
+            }
+            Match m = Regex.Match(output, @"Python\s+(\d+)\.(\d+)");
+            if (!m.Success)
+            {
+                return false;
+            }
+            int major = int.Parse(m.Groups[1].Value);
+            int minor = int.Parse(m.Groups[2].Value);
+            return major == 3 && minor >= 10 && minor <= 13;
+        }
+
+        private static bool RunFirstTimeSetup(string baseDir, string venvDir, string venvPython)
         {
             AllocConsole();
+            StreamWriter stdout = null;
+            StreamWriter stderr = null;
+            StreamReader stdin = null;
             try
             {
-                var stdout = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
-                var stderr = new StreamWriter(Console.OpenStandardError()) { AutoFlush = true };
-                var stdin = new StreamReader(Console.OpenStandardInput());
+                stdout = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
+                stderr = new StreamWriter(Console.OpenStandardError()) { AutoFlush = true };
+                stdin = new StreamReader(Console.OpenStandardInput());
                 Console.SetOut(stdout);
                 Console.SetError(stderr);
                 Console.SetIn(stdin);
@@ -84,14 +149,32 @@ namespace RoboSoccerLauncher
                 Console.WriteLine("==================================================");
                 Console.WriteLine();
 
-                if (!File.Exists(venvPython))
+                // Recreate .venv if it is missing, broken, moved, or built with an unsupported Python version
+                bool needCreateVenv = !File.Exists(venvPython) || !IsSupportedPython(venvPython, "", baseDir);
+                if (needCreateVenv)
                 {
+                    if (Directory.Exists(venvDir))
+                    {
+                        Console.WriteLine("Existing .venv is broken or uses an unsupported Python version. Rebuilding...");
+                        try
+                        {
+                            Directory.Delete(venvDir, true);
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine("[ERROR] Could not remove old .venv folder: " + ex.Message);
+                            Console.WriteLine("Please delete the .venv folder manually and run Play Robo Soccer.exe again.");
+                            WaitBeforeClose();
+                            return false;
+                        }
+                    }
+
                     PythonSpec? py = FindSystemPython(baseDir);
                     if (!py.HasValue)
                     {
-                        Console.WriteLine("[ERROR] Python was not found on this PC.");
+                        Console.WriteLine("[ERROR] Compatible Python (3.10 - 3.13) was not found on this PC.");
                         Console.WriteLine();
-                        Console.WriteLine("Please install Python 3.11 - 3.13 from https://www.python.org/downloads/");
+                        Console.WriteLine("Please install Python 3.10 - 3.13 from https://www.python.org/downloads/");
                         Console.WriteLine("and check \"Add python.exe to PATH\" during installation,");
                         Console.WriteLine("then double-click Play Robo Soccer.exe again.");
                         WaitBeforeClose();
@@ -112,7 +195,8 @@ namespace RoboSoccerLauncher
                     }
                 }
 
-                if (RunSilent(venvPython, "-c \"import direct, panda3d, numpy, PIL\"", baseDir) != 0)
+                string dummy;
+                if (RunSilent(venvPython, "-c \"import direct, panda3d, numpy, PIL\"", baseDir, out dummy) != 0)
                 {
                     Console.WriteLine("Installing required packages: panda3d, numpy, pillow...");
                     Console.WriteLine("This only happens once and may take a minute.");
@@ -132,7 +216,7 @@ namespace RoboSoccerLauncher
                         return false;
                     }
 
-                    if (RunSilent(venvPython, "-c \"import direct, panda3d, numpy, PIL\"", baseDir) != 0)
+                    if (RunSilent(venvPython, "-c \"import direct, panda3d, numpy, PIL\"", baseDir, out dummy) != 0)
                     {
                         Console.WriteLine();
                         Console.WriteLine("[ERROR] Installed packages could not be imported.");
@@ -147,6 +231,9 @@ namespace RoboSoccerLauncher
             }
             finally
             {
+                if (stdout != null) try { stdout.Dispose(); } catch { }
+                if (stderr != null) try { stderr.Dispose(); } catch { }
+                if (stdin != null) try { stdin.Dispose(); } catch { }
                 FreeConsole();
             }
         }
@@ -165,10 +252,7 @@ namespace RoboSoccerLauncher
 
             foreach (PythonSpec candidate in candidates)
             {
-                string args = string.IsNullOrEmpty(candidate.PrefixArgs)
-                    ? "--version"
-                    : candidate.PrefixArgs + " --version";
-                if (RunSilent(candidate.FileName, args, baseDir) == 0)
+                if (IsSupportedPython(candidate.FileName, candidate.PrefixArgs, baseDir))
                 {
                     return candidate;
                 }
@@ -176,8 +260,9 @@ namespace RoboSoccerLauncher
             return null;
         }
 
-        private static int RunSilent(string fileName, string arguments, string workDir)
+        private static int RunSilent(string fileName, string arguments, string workDir, out string combinedOutput)
         {
+            combinedOutput = "";
             try
             {
                 var psi = new ProcessStartInfo
@@ -190,12 +275,22 @@ namespace RoboSoccerLauncher
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
+                var errBuf = new StringBuilder();
                 using (Process proc = Process.Start(psi))
                 {
                     if (proc == null) return -1;
-                    proc.StandardOutput.ReadToEnd();
-                    proc.StandardError.ReadToEnd();
+                    // Drain stderr asynchronously while reading stdout to prevent OS pipe deadlocks
+                    proc.ErrorDataReceived += (s, e) =>
+                    {
+                        if (e.Data != null && errBuf.Length < 4096)
+                        {
+                            errBuf.AppendLine(e.Data);
+                        }
+                    };
+                    proc.BeginErrorReadLine();
+                    string outText = proc.StandardOutput.ReadToEnd();
                     proc.WaitForExit();
+                    combinedOutput = (outText + "\n" + errBuf.ToString()).Trim();
                     return proc.ExitCode;
                 }
             }
@@ -259,19 +354,39 @@ namespace RoboSoccerLauncher
 
             try
             {
+                var errTail = new StringBuilder();
                 using (Process proc = Process.Start(psi))
                 {
                     if (proc == null)
                     {
                         return 1;
                     }
-                    string stderr = proc.StandardError.ReadToEnd();
+                    // Keep only a bounded rolling stderr tail in memory across long game sessions
+                    proc.ErrorDataReceived += (s, e) =>
+                    {
+                        if (e.Data == null) return;
+                        lock (errTail)
+                        {
+                            errTail.AppendLine(e.Data);
+                            if (errTail.Length > 4096)
+                            {
+                                errTail.Remove(0, errTail.Length - 2048);
+                            }
+                        }
+                    };
+                    proc.BeginErrorReadLine();
                     proc.WaitForExit();
                     if (proc.ExitCode != 0)
                     {
-                        string details = string.IsNullOrWhiteSpace(stderr)
-                            ? "The simulator exited with code " + proc.ExitCode + "."
-                            : stderr.Trim();
+                        string details;
+                        lock (errTail)
+                        {
+                            details = errTail.ToString().Trim();
+                        }
+                        if (string.IsNullOrWhiteSpace(details))
+                        {
+                            details = "The simulator exited with code " + proc.ExitCode + ".";
+                        }
                         if (details.Length > 1200)
                         {
                             details = details.Substring(details.Length - 1200);

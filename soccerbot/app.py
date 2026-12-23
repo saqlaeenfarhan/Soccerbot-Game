@@ -367,6 +367,7 @@ class RoboSoccerApp(ShowBase):
 
     def finish_repair_timeout(self) -> None:
         if self.referee and self.physics:
+            self._shake_trauma = 0.0
             self.ui.hide_repair_overlay()
             self.replay.clear()
             self.referee.finish_repair_timeout(self.physics)
@@ -513,6 +514,7 @@ class RoboSoccerApp(ShowBase):
                 continue
 
             # Live match actions (PLAYING, WARMUP, COUNTDOWN, GOAL_CELEBRATION, GOAL_REPLAY)
+            self.inputs.reset_nav_repeat()
             if act == "pause":
                 self.pause_match()
             elif act == "camera":
@@ -646,6 +648,9 @@ class RoboSoccerApp(ShowBase):
             cmd_a = (0.0, 0.0)
             cmd_b = (0.0, 0.0)
 
+        # Keep Left-Stick driving from priming hold-to-repeat nav timers before an overlay opens
+        self.inputs.reset_nav_repeat()
+
         # AI auto-calls repair timeout if completely disabled/dead battery with time left
         if (
             self.ui.game_mode == "vs_ai"
@@ -654,6 +659,8 @@ class RoboSoccerApp(ShowBase):
             and (phys.bots[TEAM_B].battery_pct <= 0.1 or phys.bots[TEAM_B].integrity <= 0.1)
         ):
             if ref.start_repair_timeout(TEAM_B, phys):
+                self._shake_trauma = 0.0
+                self.audio.silence_motors()
                 self.ui.show_repair_overlay(ref)
                 return task.cont
 

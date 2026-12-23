@@ -326,8 +326,8 @@ class GameUI:
         self._mode_btn = _btn(panel, f"<  {mode_labels[self.game_mode]}  >", (0.0, 0, 0.56), self._cycle_mode, scale=0.041, width=30.0)
 
         _lbl(panel, "AI & RULES", (-0.72, 0, 0.46), scale=0.032, fg=COL_MUTED, align=TextNode.ALeft)
-        self._diff_btn = _btn(panel, f"Tier: {self.ai_difficulty}", (-0.37, 0, 0.38), self._cycle_diff, scale=0.036, width=18.5)
-        self._style_btn = _btn(panel, f"Style: {self.ai_playstyle}", (0.29, 0, 0.38), self._cycle_style, scale=0.034, width=23.5)
+        self._diff_btn = _btn(panel, f"Tier: {self.ai_difficulty}", (-0.40, 0, 0.38), self._cycle_diff, scale=0.034, width=17.5)
+        self._style_btn = _btn(panel, f"Style: {self.ai_playstyle}", (0.31, 0, 0.38), self._cycle_style, scale=0.034, width=22.0)
 
         half_lbl = {60.0: "1:00 (Short)", 150.0: "2:30 (Std)", 300.0: "5:00 (Long)"}.get(self.half_duration_sec, "2:30 (Std)")
         self._half_btn = _btn(panel, f"Half: {half_lbl}", (-0.37, 0, 0.27), self._cycle_half_length, scale=0.035, width=19.0)
@@ -543,15 +543,17 @@ class GameUI:
         self._suppress_slider_cb = True
         for field_name, label, vmin, vmax, step, ypos, fmt in sliders:
             val = getattr(self.garage_cfg, field_name)
-            title_lbl = _lbl(panel, label, (-0.78, 0, ypos + 0.028), scale=0.030, fg=COL_MUTED, align=TextNode.ALeft)
-            val_lbl = _lbl(panel, fmt.format(val), (0.76, 0, ypos + 0.028), scale=0.032, fg=COL_GOLD, align=TextNode.ARight)
+            title_lbl = _lbl(panel, label, (-0.78, 0, ypos + 0.030), scale=0.030, fg=COL_MUTED, align=TextNode.ALeft)
+            val_lbl = _lbl(panel, fmt.format(val), (0.76, 0, ypos + 0.030), scale=0.032, fg=COL_GOLD, align=TextNode.ARight)
             sl = DirectSlider(
                 parent=panel,
                 range=(vmin, vmax),
                 value=val,
                 pageSize=(vmax - vmin) * 0.1,
                 scale=0.58,
-                pos=(0.0, 0, ypos - 0.012),
+                pos=(0.0, 0, ypos - 0.016),
+                frameSize=(-1.0, 1.0, -0.024, 0.024),
+                thumb_frameSize=(-0.032, 0.032, -0.042, 0.042),
                 frameColor=(0.22, 0.27, 0.36, 1.0),
                 thumb_frameColor=t_col,
                 command=self._on_garage_slider,
@@ -598,7 +600,9 @@ class GameUI:
         self._on_garage_slider(field_name, fmt)
 
     def _attach_preview_view_bar(self, root: DirectFrame) -> None:
-        self._preview_view_caption = "3/4 SPIN"
+        cur_mode = getattr(self.base, "garage_view_mode", "spin")
+        mode_labels = {"front": "FRONT", "side": "SIDE", "top": "TOP", "spin": "3/4 SPIN"}
+        self._preview_view_caption = mode_labels.get(cur_mode, "3/4 SPIN")
         bar = DirectFrame(
             parent=root,
             frameColor=(0.07, 0.09, 0.13, 0.84),
@@ -657,11 +661,20 @@ class GameUI:
         if sl is None or vl is None:
             return
         val = float(sl["value"])
+        old_val = float(getattr(self.garage_cfg, field_name))
+        if abs(val - old_val) < 1e-3:
+            return
         setattr(self.garage_cfg, field_name, val)
         self.garage_cfg = self.garage_cfg.clamped()
-        vl["text"] = fmt.format(getattr(self.garage_cfg, field_name))
+        clamped_val = float(getattr(self.garage_cfg, field_name))
+        vl["text"] = fmt.format(clamped_val)
+        if abs(float(sl["value"]) - clamped_val) > 0.02:
+            self._suppress_slider_cb = True
+            sl["value"] = clamped_val
+            self._suppress_slider_cb = False
         self._auto_focus_for_field(field_name)
-        self._refresh_garage_readout()
+        rebuild_mesh = field_name in ("bracket_height_cm", "pocket_depth_cm")
+        self._refresh_garage_readout(rebuild_mesh=rebuild_mesh)
 
     def _cycle_preset(self, step: int = 1) -> None:
         if not self.presets:
@@ -728,7 +741,7 @@ class GameUI:
                 self._garage_widgets[f"vl_{k}"]["text"] = fmt.format(v)
         self._suppress_slider_cb = False
 
-    def _refresh_garage_readout(self) -> None:
+    def _refresh_garage_readout(self, rebuild_mesh: bool = True) -> None:
         ok, errs = self.garage_cfg.validate()
         perf = self.garage_cfg.derived_performance()
         tot_len = self.garage_cfg.total_length_cm()
@@ -748,7 +761,8 @@ class GameUI:
             f"Top Speed: {perf['max_speed']:.2f} m/s   |   Push Force: {perf['drive_force']:.1f} N\n"
             f"Armor Integrity: {perf['max_integrity']:.0f} HP   |   Est. Battery: ~{batt_mins:.1f} min"
         )
-        self.cb["preview_garage_bot"](self.garage_cfg)
+        if rebuild_mesh:
+            self.cb["preview_garage_bot"](self.garage_cfg)
 
     def _save_current_preset(self) -> None:
         ne = self._garage_widgets.get("name_entry")
@@ -828,15 +842,17 @@ class GameUI:
         for idx, (field_name, label, vmin, vmax, step, fmt) in enumerate(dim_specs):
             ypos = y_start - idx * y_step
             val = getattr(self.garage_cfg, field_name)
-            title_lbl = _lbl(panel, label, (-0.78, 0, ypos + 0.020), scale=0.028, fg=COL_MUTED, align=TextNode.ALeft)
-            val_lbl = _lbl(panel, fmt.format(val), (0.76, 0, ypos + 0.020), scale=0.030, fg=COL_GOLD, align=TextNode.ARight)
+            title_lbl = _lbl(panel, label, (-0.78, 0, ypos + 0.025), scale=0.028, fg=COL_MUTED, align=TextNode.ALeft)
+            val_lbl = _lbl(panel, fmt.format(val), (0.76, 0, ypos + 0.025), scale=0.030, fg=COL_GOLD, align=TextNode.ARight)
             sl = DirectSlider(
                 parent=panel,
                 range=(vmin, vmax),
                 value=val,
                 pageSize=(vmax - vmin) * 0.1,
                 scale=0.58,
-                pos=(0.0, 0, ypos - 0.014),
+                pos=(0.0, 0, ypos - 0.017),
+                frameSize=(-1.0, 1.0, -0.024, 0.024),
+                thumb_frameSize=(-0.032, 0.032, -0.042, 0.042),
                 frameColor=(0.22, 0.27, 0.36, 1.0),
                 thumb_frameColor=t_col,
                 command=self._on_dims_slider,
@@ -861,8 +877,8 @@ class GameUI:
 
         back_btn = _btn(panel, "< BACK TO GARAGE", (-0.34, 0, -0.85), self.close_dimensions_to_garage, scale=0.042, width=15.5, color=COL_BTN)
         apply_btn = _btn(panel, "APPLY & RETURN", (0.35, 0, -0.85), self._apply_from_dims, scale=0.042, width=15.5, color=COL_BTN_ACCENT)
-        nav_items.append(NavItem(back_btn, "button", COL_BTN, self.close_dimensions_to_garage))
-        nav_items.append(NavItem(apply_btn, "button", COL_BTN_ACCENT, self._apply_from_dims))
+        nav_items.append(NavItem(back_btn, "button", COL_BTN, self.close_dimensions_to_garage, on_right=lambda: self.nav.move(1)))
+        nav_items.append(NavItem(apply_btn, "button", COL_BTN_ACCENT, self._apply_from_dims, on_left=lambda: self.nav.move(-1)))
 
         self.nav.set_items(nav_items, default_index=6)  # Start focused on Wedge / Bracket Height!
         self._attach_preview_view_bar(root)
@@ -916,10 +932,9 @@ class GameUI:
             vl = self._dims_widgets.get(f"vl_{k}")
             if vl is not None:
                 vl["text"] = fstr.format(v)
-            if k != field_name:
-                other_sl = self._dims_widgets.get(f"sl_{k}")
-                if other_sl is not None and abs(float(other_sl["value"]) - v) > 0.09:
-                    other_sl["value"] = v
+            other_sl = self._dims_widgets.get(f"sl_{k}")
+            if other_sl is not None and abs(float(other_sl["value"]) - v) > 0.09:
+                other_sl["value"] = v
         self._suppress_slider_cb = False
         self._auto_focus_for_field(field_name)
         self._refresh_dims_readout()
@@ -989,12 +1004,12 @@ class GameUI:
             self._hud[f"name_{idx}"] = _lbl(card, "", (-0.33, 0, 0.12), scale=0.034, fg=col, align=TextNode.ALeft)
             self._hud[f"batt_lbl_{idx}"] = _lbl(card, "BATT", (-0.33, 0, 0.055), scale=0.028, fg=COL_MUTED, align=TextNode.ALeft)
             self._hud[f"batt_bar_{idx}"] = DirectWaitBar(
-                parent=card, range=100.0, value=100.0, pos=(0.06, 0, 0.062), scale=0.25,
+                parent=card, range=100.0, value=100.0, pos=(0.10, 0, 0.062), scale=0.225,
                 barColor=(0.22, 0.85, 0.45, 1.0), frameColor=(0.16, 0.19, 0.24, 1.0),
             )
             self._hud[f"int_lbl_{idx}"] = _lbl(card, "ARMOR", (-0.33, 0, -0.015), scale=0.028, fg=COL_MUTED, align=TextNode.ALeft)
             self._hud[f"int_bar_{idx}"] = DirectWaitBar(
-                parent=card, range=100.0, value=100.0, pos=(0.06, 0, -0.008), scale=0.25,
+                parent=card, range=100.0, value=100.0, pos=(0.10, 0, -0.008), scale=0.225,
                 barColor=(0.30, 0.72, 1.0, 1.0), frameColor=(0.16, 0.19, 0.24, 1.0),
             )
             self._hud[f"meta_{idx}"] = _lbl(card, "", (-0.33, 0, -0.10), scale=0.029, fg=COL_TEXT, align=TextNode.ALeft)
@@ -1026,8 +1041,7 @@ class GameUI:
             skip_key = g["confirm"] if use_pad_prompts else "SPACE"
             self._hud["half"]["text"] = f"WARM-UP ({skip_key}: START)"
         elif ref.phase == ref.PHASE_GOAL_REPLAY:
-            skip_key = g["confirm"] if use_pad_prompts else "SPACE"
-            self._hud["half"]["text"] = f"INSTANT REPLAY 0.38x ({skip_key}: SKIP)"
+            self._hud["half"]["text"] = "INSTANT REPLAY 0.38x"
         elif ref.phase == ref.PHASE_HALFTIME:
             self._hud["half"]["text"] = "HALFTIME MAINTENANCE BREAK"
         elif ref.phase == ref.PHASE_REPAIR:
@@ -1094,7 +1108,7 @@ class GameUI:
         else:
             self._hud["cam_hint"]["text"] = (
                 f"[C] Cam: {cam_name}  |  [R] P1 Reset  [T] P1 Repair  |  "
-                f"[Shift] P2 Reset  [P] P2 Repair  |  [M] Mute  [Esc] Pause"
+                f"[RShift] P2 Reset  [P] P2 Repair  |  [M] Mute  [Esc] Pause"
             )
 
     # ------------------------------------------------------------------
@@ -1183,11 +1197,11 @@ class GameUI:
         b_go = _btn(panel, "START 2ND HALF NOW", (0, 0, -0.34), self.cb["start_second_half"], scale=0.052, width=20.0, color=COL_BTN_ACCENT)
         self.nav.set_items(
             [
+                NavItem(b_a, "button", COL_BTN, lambda: self.cb["open_garage"](TEAM_A, "halftime"), on_right=lambda: self.nav.move(1)),
+                NavItem(b_b, "button", COL_BTN, lambda: self.cb["open_garage"](TEAM_B, "halftime"), on_left=lambda: self.nav.move(-1)),
                 NavItem(b_go, "button", COL_BTN_ACCENT, self.cb["start_second_half"]),
-                NavItem(b_a, "button", COL_BTN, lambda: self.cb["open_garage"](TEAM_A, "halftime")),
-                NavItem(b_b, "button", COL_BTN, lambda: self.cb["open_garage"](TEAM_B, "halftime")),
             ],
-            default_index=0,
+            default_index=2,
         )
 
     def update_halftime_overlay(self, ref: MatchReferee) -> None:
@@ -1261,8 +1275,8 @@ class GameUI:
         b_menu = _btn(panel, "MAIN MENU", (0.36, 0, -0.32), self.cb["return_menu"], scale=0.050, width=13.0, color=COL_BTN)
         self.nav.set_items(
             [
-                NavItem(b_rem, "button", COL_BTN_ACCENT, self.cb["start_match"]),
-                NavItem(b_menu, "button", COL_BTN, self.cb["return_menu"]),
+                NavItem(b_rem, "button", COL_BTN_ACCENT, self.cb["start_match"], on_right=lambda: self.nav.move(1)),
+                NavItem(b_menu, "button", COL_BTN, self.cb["return_menu"], on_left=lambda: self.nav.move(-1)),
             ],
             default_index=0,
         )

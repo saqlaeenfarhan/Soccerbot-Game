@@ -175,6 +175,9 @@ class MatchReferee:
             self.set_callout(f"{self.teams[team].name}: MAX 3-MIN REPAIR TIME EXHAUSTED!", (1.0, 0.3, 0.2, 1.0), 2.4)
             return False
         bot = physics.bots[team]
+        if bot.integrity_pct() >= 99.5 and bot.battery_pct >= 99.0:
+            self.set_callout(f"{self.teams[team].name}: ALREADY AT 100% — NO REPAIR NEEDED", (0.75, 0.85, 1.0, 1.0), 2.0)
+            return False
         self.phase = self.PHASE_REPAIR
         self.repair_team = team
         self.repair_sim_elapsed = 0.0

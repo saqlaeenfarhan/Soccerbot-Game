@@ -34,7 +34,7 @@ python -m venv .venv
 | Action | Player 1 (Keyboard) | Player 2 (Local 2P Keyboard) | Xbox Controller | PlayStation Controller |
 |---|---|---|---|---|
 | **RC Drive (Default)** | `W` / `S`, `A` / `D` | `Up` / `Down`, `Left` / `Right` | **Dual-Stick RC:** Left Stick Y (throttle) + Right Stick X (steer)<br>**Right Stick Mode:** Right Stick (all movement) | **Dual-Stick RC:** Left Stick Y (throttle) + Right Stick X (steer)<br>**Right Stick Mode:** Right Stick (all movement) |
-| **Tank-Drive (Toggle in Garage/Pause)** | `Q` / `A` left, `E` / `D` right | `U` / `J` left, `O` / `L` right | Left Stick Y (left) + Right Stick Y (right) | Left Stick Y (left) + Right Stick Y (right) |
+| **Tank-Drive (Toggle in Garage)** | `Q` / `A` left, `E` / `D` right | `U` / `J` left, `O` / `L` right | Left Stick Y (left) + Right Stick Y (right) | Left Stick Y (left) + Right Stick Y (right) |
 | **Restart / Free Reset** | `R` | `Right Shift` / `Backspace` | `X` | `Square` |
 | **Repair Timeout** | `T` | `P` | `Y` | `Triangle` |
 | **Skip Replay / Warm-Up / Confirm** | `Space` | — | `A` | `Cross` |

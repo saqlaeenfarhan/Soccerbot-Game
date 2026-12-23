@@ -303,6 +303,11 @@ class InputManager:
 
         return events
 
+    def reset_nav_repeat(self) -> None:
+        """Clear held directional nav repeat timers (prevents driving stick bleed into overlays)."""
+        self._nav_hold_timers.clear()
+        self._nav_repeating.clear()
+
     def _read_gamepad_tracks(self, pad_idx: int, gamepad_mode: str) -> Tuple[float, float]:
         if pad_idx >= len(self.gamepads):
             return (0.0, 0.0)
