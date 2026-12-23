@@ -14,6 +14,7 @@ from panda3d.core import (
     GeomVertexWriter,
     NodePath,
     Texture,
+    TransparencyAttrib,
     Vec3,
     Vec4,
 )
@@ -405,16 +406,20 @@ def build_arena_visuals(parent: NodePath, textures: Dict[str, Texture]) -> NodeP
             color=wood_rim,
         )
 
-    # West (-X, Team A goal) and East (+X, Team B goal) end walls split around 18-inch goal cutout
+    # West (-X, Team A goal) and East (+X, Team B goal) end walls split around 18-inch goal cutout.
+    # Group West wall panels & goal-box shell under "west_near_wall_fade" so Goalpost Eye-Level
+    # mode can smoothly fade the near wall to translucent glass when the ball approaches Team A's wall.
+    west_fade_group = root.attachNewNode("west_near_wall_fade")
     wing_len = ARENA_HALF_W - GOAL_HALF_W
     for end_name, sx, team_col in (
         ("west", -(ARENA_HALF_L + wt * 0.5), (0.14, 0.42, 0.88, 1.0)),
         ("east", ARENA_HALF_L + wt * 0.5, (0.12, 0.56, 0.28, 1.0)),
     ):
+        wall_parent = west_fade_group if end_name == "west" else root
         for y_sign in (-1.0, 1.0):
             wy = y_sign * (GOAL_HALF_W + wing_len * 0.5)
             make_box(
-                root,
+                wall_parent,
                 f"end_{end_name}_{y_sign}",
                 (wt, wing_len, wh),
                 pos=(sx, wy, wh * 0.5),
@@ -455,7 +460,7 @@ def build_arena_visuals(parent: NodePath, textures: Dict[str, Texture]) -> NodeP
         # Back wall of goal box + subtle inner net grid ribs
         back_x = sign_x * (ARENA_HALF_L + GOAL_DEPTH + 0.015)
         make_box(
-            root,
+            wall_parent,
             f"gbox_back_{end_name}",
             (0.03, GOAL_WIDTH + 0.04, GOAL_HEIGHT + 0.02),
             pos=(back_x, 0, (GOAL_HEIGHT + 0.02) * 0.5),
@@ -465,13 +470,13 @@ def build_arena_visuals(parent: NodePath, textures: Dict[str, Texture]) -> NodeP
         net_col = (0.42, 0.45, 0.50, 1.0)
         for ni in range(-3, 4):
             ny = ni * (GOAL_WIDTH / 8.0)
-            make_box(root, f"gnet_v_{end_name}_{ni}", (0.004, 0.004, GOAL_HEIGHT), pos=(net_x, ny, GOAL_HEIGHT * 0.5), color=net_col)
+            make_box(wall_parent, f"gnet_v_{end_name}_{ni}", (0.004, 0.004, GOAL_HEIGHT), pos=(net_x, ny, GOAL_HEIGHT * 0.5), color=net_col)
         for nz in (0.04, 0.08, 0.12):
-            make_box(root, f"gnet_h_{end_name}_{nz:.2f}", (0.004, GOAL_WIDTH - 0.01, 0.004), pos=(net_x, 0.0, nz), color=net_col)
+            make_box(wall_parent, f"gnet_h_{end_name}_{nz:.2f}", (0.004, GOAL_WIDTH - 0.01, 0.004), pos=(net_x, 0.0, nz), color=net_col)
         # Side walls of goal box
         for y_sign in (-1.0, 1.0):
             make_box(
-                root,
+                wall_parent,
                 f"gbox_side_{end_name}_{y_sign}",
                 (GOAL_DEPTH, 0.025, GOAL_HEIGHT + 0.02),
                 pos=(box_cx, y_sign * (GOAL_HALF_W + 0.0125), (GOAL_HEIGHT + 0.02) * 0.5),
@@ -479,7 +484,7 @@ def build_arena_visuals(parent: NodePath, textures: Dict[str, Texture]) -> NodeP
             )
         # Roof of goal box
         make_box(
-            root,
+            wall_parent,
             f"gbox_roof_{end_name}",
             (GOAL_DEPTH + 0.03, GOAL_WIDTH + 0.04, 0.018),
             pos=(box_cx, 0, GOAL_HEIGHT + 0.018),
@@ -499,6 +504,52 @@ def build_ball_visual(parent: NodePath, textures: Dict[str, Texture]) -> NodePat
         color=(1.0, 1.0, 1.0, 1.0),
         tex=textures.get("ball"),
     )
+
+
+def build_ball_xray_ring(parent: NodePath) -> NodePath:
+    """Glowing through-wall locator ring rendered around the ball near Team A's wall in Eye-Level mode."""
+    inner_r = BALL_RADIUS + 0.016
+    outer_r = BALL_RADIUS + 0.038
+    segments = 32
+    vformat = GeomVertexFormat.get_v3n3t2()
+    vdata = GeomVertexData("ball_xray_ring", vformat, Geom.UH_static)
+    vw = GeomVertexWriter(vdata, "vertex")
+    nw = GeomVertexWriter(vdata, "normal")
+    tw = GeomVertexWriter(vdata, "texcoord")
+    tris = GeomTriangles(Geom.UH_static)
+
+    for i in range(segments + 1):
+        ang = 2.0 * math.pi * i / segments
+        ca, sa = math.cos(ang), math.sin(ang)
+        vw.addData3f(inner_r * ca, inner_r * sa, 0.0)
+        nw.addData3f(0.0, 0.0, 1.0)
+        tw.addData2f(0.0, i / segments)
+        vw.addData3f(outer_r * ca, outer_r * sa, 0.0)
+        nw.addData3f(0.0, 0.0, 1.0)
+        tw.addData2f(1.0, i / segments)
+
+    for i in range(segments):
+        i0 = i * 2
+        i1 = i0 + 1
+        i2 = i0 + 2
+        i3 = i0 + 3
+        tris.addVertices(i0, i1, i3)
+        tris.addVertices(i0, i3, i2)
+
+    geom = Geom(vdata)
+    geom.addPrimitive(tris)
+    node = GeomNode("ball_xray_ring")
+    node.addGeom(geom)
+    np = parent.attachNewNode(node)
+    np.setColor(1.0, 0.86, 0.16, 1.0)
+    np.setLightOff(1)
+    np.setTransparency(TransparencyAttrib.MAlpha)
+    np.setDepthTest(False)
+    np.setDepthWrite(False)
+    np.setBin("fixed", 45)
+    np.setTwoSided(True)
+    np.hide()
+    return np
 
 
 def make_trapezoid_prism(

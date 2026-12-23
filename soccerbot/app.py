@@ -17,6 +17,7 @@ from panda3d.core import (
     NodePath,
     Point3,
     PointLight,
+    TransparencyAttrib,
     Vec3,
     Vec4,
     WindowProperties,
@@ -36,7 +37,7 @@ from .constants import (
 )
 from .controls import InputManager
 from .fx import CollisionFXManager
-from .geometry import build_arena_visuals, build_ball_visual, build_bot_visual
+from .geometry import build_arena_visuals, build_ball_visual, build_ball_xray_ring, build_bot_visual
 from .physics import RoboSoccerPhysics
 from .referee import MatchReferee
 from .replay import GoalReplayRecorder
@@ -89,6 +90,9 @@ class RoboSoccerApp(ShowBase):
         # Lighting & competition hall arena
         self._setup_lights()
         self.arena_np = build_arena_visuals(self.render, self.textures)
+        self._west_wall_fade_np = self.arena_np.find("**/west_near_wall_fade")
+        self.ball_xray_ring = build_ball_xray_ring(self.render)
+        self._near_wall_fade: float = 0.0
         self.fx = CollisionFXManager(self.render)
 
         # Load starting bot configs from presets (Blue Wedge for Team A, Green U-Cradle for Team B)
@@ -257,6 +261,7 @@ class RoboSoccerApp(ShowBase):
         self.audio.silence_motors()
         self.replay.stop_playback()
         self.fx.clear()
+        self._reset_near_wall_visibility()
         self._shake_trauma = 0.0
         self._match_cam_pos = None
         self._match_cam_look = None
@@ -307,6 +312,7 @@ class RoboSoccerApp(ShowBase):
 
     def open_garage(self, team: int, return_to: str = "menu") -> None:
         self.audio.silence_motors()
+        self._reset_near_wall_visibility()
         self.screen_state = "garage"
         self.garage_view_mode = "spin"
         self._garage_bot_h = -125.0
@@ -964,13 +970,60 @@ class RoboSoccerApp(ShowBase):
         )
         return des, look
 
+    def _reset_near_wall_visibility(self) -> None:
+        self._near_wall_fade = 0.0
+        if self._west_wall_fade_np is not None and not self._west_wall_fade_np.isEmpty():
+            self._west_wall_fade_np.setTransparency(TransparencyAttrib.MNone)
+            self._west_wall_fade_np.setColorScale(1.0, 1.0, 1.0, 1.0)
+            self._west_wall_fade_np.setDepthWrite(True)
+        if self.ball_xray_ring is not None:
+            self.ball_xray_ring.hide()
+        self.camLens.setFov(40.0)
+
+    def _update_near_wall_visibility(self, dt: float, ball_pos: Point3) -> None:
+        """In Goalpost Eye-Level mode, fade Team A's near wall & show a ball ring when the ball hugs that wall."""
+        in_eye_level = (
+            self.screen_state == "match"
+            and CAMERA_MODES[self.camera_idx] == "Goalpost Eye-Level"
+            and self.referee is not None
+            and self.referee.phase != MatchReferee.PHASE_GOAL_REPLAY
+        )
+        if in_eye_level:
+            # Start fading at x = -0.72 m, full translucent glass cutaway by x <= -1.18 m
+            target = max(0.0, min(1.0, (-0.72 - ball_pos.x) / 0.46))
+        else:
+            target = 0.0
+
+        self._near_wall_fade += (target - self._near_wall_fade) * min(1.0, dt * 10.0)
+        if self._near_wall_fade < 0.01 and target == 0.0:
+            self._reset_near_wall_visibility()
+            return
+
+        if self._west_wall_fade_np is not None and not self._west_wall_fade_np.isEmpty():
+            alpha = 1.0 - 0.76 * self._near_wall_fade
+            self._west_wall_fade_np.setTransparency(TransparencyAttrib.MAlpha)
+            self._west_wall_fade_np.setColorScale(1.0, 1.0, 1.0, alpha)
+            self._west_wall_fade_np.setDepthWrite(False)
+
+        if self.ball_xray_ring is not None:
+            if self._near_wall_fade > 0.02:
+                self.ball_xray_ring.show()
+                self.ball_xray_ring.setPos(ball_pos.x, ball_pos.y, max(0.014, ball_pos.z * 0.45))
+                pulse = 1.0 + 0.09 * math.sin(self.sim_time * 7.5)
+                self.ball_xray_ring.setScale(pulse)
+                self.ball_xray_ring.setColorScale(1.0, 0.88, 0.18, 0.90 * self._near_wall_fade)
+            else:
+                self.ball_xray_ring.hide()
+
     def _update_match_camera(self, dt: float) -> None:
         if not self.physics:
             return
         bp = self.physics.ball_np.getPos()
+        self._update_near_wall_visibility(dt, bp)
         mode = CAMERA_MODES[self.camera_idx]
 
         if mode == "Sideline Broadcast":
+            self.camLens.setFov(40.0)
             # Classic operator sideline view showing both goals clearly
             des_pos = Point3(bp.x * 0.22, -3.05, 2.15)
             des_look = Point3(bp.x * 0.28, bp.y * 0.16, 0.04)
@@ -978,12 +1031,14 @@ class RoboSoccerApp(ShowBase):
 
         elif mode == "Goalpost Eye-Level":
             # Slightly elevated standing view (~2.15m) behind YOUR Team A goalpost (-X),
-            # clearly showing both your own goalpost in the foreground and the enemy goalpost ahead!
+            # with a natural wider eye FOV so your near side wall + corners stay in view alongside the enemy goal!
+            self.camLens.setFov(49.0)
             des_pos = Point3(-3.50, bp.y * 0.12, 2.15)
-            des_look = Point3(-0.18, bp.y * 0.14, 0.04)
+            des_look = Point3(-0.34, bp.y * 0.14, 0.04)
             pos_rate, look_rate = 6.0, 8.0
 
         else:
+            self.camLens.setFov(40.0)
             # Behind-Bot Chase (tracks Team A) with goal-roof & obstacle clearance
             des_pos, des_look = self._compute_chase_camera(self.physics.bots[TEAM_A])
             pos_rate, look_rate = 8.5, 11.0

@@ -565,6 +565,16 @@ class TestRoboSoccerRulesAndPhysics(unittest.TestCase):
         )
         mgr._win_listener.ignoreAll()
 
+        # 6. Goalpost Eye-Level near-wall cutaway group & through-wall ball locator ring
+        from soccerbot.geometry import build_arena_visuals, build_ball_xray_ring
+
+        vis_root = NodePath("near_wall_vis_test")
+        arena_vis = build_arena_visuals(vis_root, {})
+        self.assertFalse(arena_vis.find("**/west_near_wall_fade").isEmpty())
+        ring = build_ball_xray_ring(vis_root)
+        self.assertTrue(ring.isHidden())
+        vis_root.removeNode()
+
 
 if __name__ == "__main__":
     unittest.main()

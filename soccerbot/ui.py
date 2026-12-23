@@ -1081,6 +1081,7 @@ class GameUI:
         # Lifted cleanly above the bottom hint bar (card bottom = -0.905 vs hint top = -0.928) -> zero corner overlap
         for idx, xpos, col in ((TEAM_A, -0.92, COL_TEAM_A), (TEAM_B, 0.92, COL_TEAM_B)):
             card = DirectFrame(parent=root, frameColor=COL_BG, frameSize=(-0.37, 0.37, -0.150, 0.150), pos=(xpos, 0, -0.755))
+            self._hud[f"card_{idx}"] = card
             _bar(card, -0.37, 0.37, 0.145, thickness=0.010, color=col)
             self._hud[f"name_{idx}"] = _lbl(card, "", (-0.34, 0, 0.098), scale=0.033, fg=col, align=TextNode.ALeft)
             self._hud[f"batt_lbl_{idx}"] = _lbl(card, "BATT", (-0.34, 0, 0.036), scale=0.027, fg=COL_MUTED, align=TextNode.ALeft)
@@ -1108,6 +1109,15 @@ class GameUI:
     ) -> None:
         if self.hud_root is None:
             return
+        # In Goalpost Eye-Level mode, dock telemetry cards to top-left/top-right empty floor
+        # so the entire near side wall and both near corners stay 100% unobstructed!
+        if "card_0" in self._hud and "card_1" in self._hud:
+            if cam_name == "Goalpost Eye-Level":
+                self._hud["card_0"].setPos(-1.35, 0, 0.81)
+                self._hud["card_1"].setPos(1.35, 0, 0.81)
+            else:
+                self._hud["card_0"].setPos(-0.92, 0, -0.755)
+                self._hud["card_1"].setPos(0.92, 0, -0.755)
         g = self._glyphs()
         self._hud["score_a"]["text"] = str(ref.teams[TEAM_A].score)
         self._hud["score_b"]["text"] = str(ref.teams[TEAM_B].score)
