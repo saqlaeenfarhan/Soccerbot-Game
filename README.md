@@ -20,7 +20,7 @@ A 3D Python desktop simulator built with **Panda3D** and 3D rigid-body physics, 
 ## Running the Simulator
 
 ### Windows (One-Click)
-Double-click **`Play Robo Soccer.exe`** (or **`play.bat`**) — on the first run it automatically creates `.venv`, installs `panda3d`, `numpy`, and `pillow` (requires Python 3.10–3.13), and launches the game.
+Double-click **`Play Robo Soccer.exe`** — on the first run it automatically creates `.venv`, installs `panda3d`, `numpy`, and `pillow` (requires Python 3.10–3.13), and launches the game.
 
 ### Manual Setup (Any OS)
 ```powershell
