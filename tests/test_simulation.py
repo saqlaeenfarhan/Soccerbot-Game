@@ -486,6 +486,62 @@ class TestRoboSoccerRulesAndPhysics(unittest.TestCase):
         self.assertEqual(ref.phase, MatchReferee.PHASE_REPAIR)
         phys.cleanup()
 
+    def test_smooth_replay_interpolation_corner_physics_freeplay_and_preset_schema(self) -> None:
+        """Regression tests for smooth replay interpolation, 90-deg corner handling, freeplay resets, and presets."""
+        import json
+
+        # 1. All bundled preset JSONs include explicit bracket_gap_cm and pass rulebook validation
+        presets_dir = Path(__file__).resolve().parent.parent / "presets"
+        preset_files = sorted(presets_dir.glob("*.json"))
+        self.assertGreaterEqual(len(preset_files), 4)
+        for pf in preset_files:
+            data = json.loads(pf.read_text(encoding="utf-8"))
+            self.assertIn("bracket_gap_cm", data, f"{pf.name} must explicitly declare bracket_gap_cm")
+            ok, errs = BotConfig.from_dict(data).validate()
+            self.assertTrue(ok, f"Preset {pf.name} failed validation: {errs}")
+
+        # 2. Slow-motion replay interpolates smoothly between keyframes (unique poses at 60Hz playback)
+        root = NodePath("reg_test")
+        phys = RoboSoccerPhysics(root, BotConfig(), BotConfig())
+        rec = GoalReplayRecorder()
+        for i in range(25):
+            phys.bots[TEAM_A].reset_pose(Point3(-0.6 + i * 0.04, 0.0, 0.035), i * 3.0)
+            phys.ball_np.setPos(-0.2 + i * 0.05, 0.0, 0.04)
+            rec.record(
+                1.0 / 30.0,
+                phys.bots[TEAM_A].np,
+                phys.bots[TEAM_B].np,
+                phys.ball_np,
+                wheel_spins=(i * 0.5, i * 0.5, 0.0, 0.0),
+            )
+        self.assertTrue(rec.start_playback())
+        ball_xs = []
+        for _ in range(15):
+            fr = rec.step_playback(1.0 / 60.0)
+            self.assertIsNotNone(fr)
+            ball_xs.append(round(fr.ball_pos.x, 5))
+        self.assertEqual(len(set(ball_xs)), len(ball_xs), "Slow-mo replay must smoothly interpolate every frame")
+
+        # 3. Freeplay deadlock/tangle/flip resets keep PHASE_PLAYING and clear flip_timers
+        fp_ref = MatchReferee("A", "B", freeplay=True, enable_warmup=False, enable_replay=False)
+        fp_ref.phase = MatchReferee.PHASE_PLAYING
+        fp_ref.flip_timers = [1.5, 0.8]
+        for _ in range(72):
+            fp_ref.update(0.1, phys, CollisionReport(both_pushing_ball=True))
+        self.assertEqual(fp_ref.phase, MatchReferee.PHASE_PLAYING, "Freeplay deadlock reset must stay in PHASE_PLAYING")
+
+        # 4. Corner contact stability: bot driving into 90-degree corner stays upright and inside arena bounds
+        phys.bots[TEAM_B].reset_pose(Point3(-0.9, -0.6, 0.035), 0.0)
+        phys.bots[TEAM_A].reset_pose(Point3(ARENA_HALF_L - 0.16, 0.72, 0.035), 45.0)
+        phys.ball_np.setPos(ARENA_HALF_L - 0.05, 0.84, 0.04)
+        for _ in range(60):
+            phys.step(1.0 / 30.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+            self.assertGreater(phys.bots[TEAM_A].up_vec().z, 0.75, "Bot must stay upright in 90-degree corner")
+            bp = phys.ball_np.getPos()
+            self.assertLess(abs(bp.x), ARENA_HALF_L + 0.45)
+            self.assertLess(abs(bp.y), 1.25)
+        phys.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

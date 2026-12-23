@@ -138,6 +138,7 @@ class MatchReferee:
         self.phase_timer = 2.5
         self.deadlock_timer = 0.0
         self.tangle_timer = 0.0
+        self.flip_timers = [0.0, 0.0]
         self.set_callout("2ND HALF KICKOFF — FRESH BATTERIES & FULL REPAIR!", (0.3, 0.95, 0.5, 1.0), 2.6)
         self.audio_events.append("whistle_short")
 
@@ -218,6 +219,7 @@ class MatchReferee:
         physics.reset_kickoff()
         self.deadlock_timer = 0.0
         self.tangle_timer = 0.0
+        self.flip_timers = [0.0, 0.0]
         if self.freeplay:
             self.phase = self.PHASE_PLAYING
             self.set_callout("BALL RESET — PRACTICE ON!", (0.4, 0.9, 0.6, 1.0), 1.6)
@@ -311,6 +313,7 @@ class MatchReferee:
                 self.teams[scorer].score += POINTS_PER_GOAL
                 self.deadlock_timer = 0.0
                 self.tangle_timer = 0.0
+                self.flip_timers = [0.0, 0.0]
                 self.phase = self.PHASE_GOAL_CELEBRATION
                 self.phase_timer = 1.25
                 self.set_callout(
@@ -348,8 +351,9 @@ class MatchReferee:
                     self.deadlock_timer = 0.0
                     self.tangle_timer = 0.0
                     physics.reset_kickoff()
-                    self.phase = self.PHASE_COUNTDOWN
-                    self.phase_timer = 1.8
+                    if not self.freeplay:
+                        self.phase = self.PHASE_COUNTDOWN
+                        self.phase_timer = 1.8
                     self.set_callout("7s DEADLOCK! REFEREE WHISTLE — FULL RESET", (1.0, 0.78, 0.15, 1.0), 2.8)
                     self.audio_events.append("whistle_double")
                     return
@@ -365,8 +369,9 @@ class MatchReferee:
                     self.deadlock_timer = 0.0
                     self.flip_timers = [0.0, 0.0]
                     physics.reset_kickoff()
-                    self.phase = self.PHASE_COUNTDOWN
-                    self.phase_timer = 1.6
+                    if not self.freeplay:
+                        self.phase = self.PHASE_COUNTDOWN
+                        self.phase_timer = 1.6
                     self.set_callout("BOTS TANGLED — REFEREE FULL RESTART", (1.0, 0.78, 0.22, 1.0), 2.6)
                     self.audio_events.append("whistle_double")
                     return
@@ -382,8 +387,9 @@ class MatchReferee:
                     self.deadlock_timer = 0.0
                     self.tangle_timer = 0.0
                     physics.reset_kickoff()
-                    self.phase = self.PHASE_COUNTDOWN
-                    self.phase_timer = 1.6
+                    if not self.freeplay:
+                        self.phase = self.PHASE_COUNTDOWN
+                        self.phase_timer = 1.6
                     self.set_callout(f"{self.teams[idx].name} FLIPPED — REFEREE FULL RESTART", (0.95, 0.75, 0.25, 1.0), 2.2)
                     self.audio_events.append("whistle_short")
                     return

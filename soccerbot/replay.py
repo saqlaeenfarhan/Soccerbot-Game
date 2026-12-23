@@ -91,8 +91,23 @@ class GoalReplayRecorder:
         self.clip.clear()
         self.buffer.clear()
 
+    @staticmethod
+    def _nlerp_quat(qa: LQuaternionf, qb: LQuaternionf, alpha: float) -> LQuaternionf:
+        """Shortest-arc normalized linear interpolation between two orientations."""
+        dot = qa.getR() * qb.getR() + qa.getI() * qb.getI() + qa.getJ() * qb.getJ() + qa.getK() * qb.getK()
+        sign = -1.0 if dot < 0.0 else 1.0
+        inv = 1.0 - alpha
+        out = LQuaternionf(
+            qa.getR() * inv + qb.getR() * sign * alpha,
+            qa.getI() * inv + qb.getI() * sign * alpha,
+            qa.getJ() * inv + qb.getJ() * sign * alpha,
+            qa.getK() * inv + qb.getK() * sign * alpha,
+        )
+        out.normalize()
+        return out
+
     def step_playback(self, dt: float) -> Optional[ReplayFrame]:
-        """Advance slow-motion playback; returns current frame or None when finished."""
+        """Advance slow-motion playback with smooth pose interpolation; returns None when finished."""
         if not self.active or not self.clip:
             return None
         self.playback_idx += (dt / self.sample_dt) * self.slowmo_factor
@@ -100,4 +115,23 @@ class GoalReplayRecorder:
         if idx >= len(self.clip):
             self.stop_playback()
             return None
-        return self.clip[idx]
+        f0 = self.clip[idx]
+        if idx + 1 >= len(self.clip):
+            return f0
+        frac = self.playback_idx - idx
+        if frac <= 1e-4:
+            return f0
+        f1 = self.clip[idx + 1]
+        return ReplayFrame(
+            t=f0.t + (f1.t - f0.t) * frac,
+            pos_a=f0.pos_a + (f1.pos_a - f0.pos_a) * frac,
+            quat_a=self._nlerp_quat(f0.quat_a, f1.quat_a, frac),
+            pos_b=f0.pos_b + (f1.pos_b - f0.pos_b) * frac,
+            quat_b=self._nlerp_quat(f0.quat_b, f1.quat_b, frac),
+            ball_pos=f0.ball_pos + (f1.ball_pos - f0.ball_pos) * frac,
+            ball_quat=self._nlerp_quat(f0.ball_quat, f1.ball_quat, frac),
+            spin_al=f0.spin_al + (f1.spin_al - f0.spin_al) * frac,
+            spin_ar=f0.spin_ar + (f1.spin_ar - f0.spin_ar) * frac,
+            spin_bl=f0.spin_bl + (f1.spin_bl - f0.spin_bl) * frac,
+            spin_br=f0.spin_br + (f1.spin_br - f0.spin_br) * frac,
+        )

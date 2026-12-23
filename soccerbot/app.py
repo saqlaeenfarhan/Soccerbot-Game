@@ -26,7 +26,14 @@ from panda3d.core import (
 from .ai import SoccerBotAI
 from .audio import CompetitionAudio
 from .bot_config import GAMEPAD_MODES, BotConfig, load_all_presets
-from .constants import TEAM_A, TEAM_B
+from .constants import (
+    ARENA_HALF_L,
+    ARENA_HALF_W,
+    GOAL_DEPTH,
+    GOAL_HALF_W,
+    TEAM_A,
+    TEAM_B,
+)
 from .controls import InputManager
 from .fx import CollisionFXManager
 from .geometry import build_arena_visuals, build_ball_visual, build_bot_visual
@@ -102,6 +109,12 @@ class RoboSoccerApp(ShowBase):
         self._last_prompt_source: str = "keyboard"
         self._shake_trauma: float = 0.0
         self._last_spark_t: float = 0.0
+        self._match_cam_pos: Optional[Point3] = None
+        self._match_cam_look: Optional[Point3] = None
+        self._replay_side_x: float = 1.0
+        self._replay_side_y: float = -1.0
+        self._replay_cam_pos: Optional[Point3] = None
+        self._replay_cam_look: Optional[Point3] = None
 
         # Active match objects
         self.physics: Optional[RoboSoccerPhysics] = None
@@ -231,6 +244,10 @@ class RoboSoccerApp(ShowBase):
         )
         self.fx.clear()
         self._shake_trauma = 0.0
+        self._match_cam_pos = None
+        self._match_cam_look = None
+        self._replay_cam_pos = None
+        self._replay_cam_look = None
 
     # ------------------------------------------------------------------
     # SCREEN TRANSITIONS
@@ -238,6 +255,11 @@ class RoboSoccerApp(ShowBase):
     def return_to_menu(self) -> None:
         self._destroy_garage_stage()
         self.audio.silence_motors()
+        self.replay.stop_playback()
+        self.fx.clear()
+        self._shake_trauma = 0.0
+        self._match_cam_pos = None
+        self._match_cam_look = None
         self.paused = False
         self.screen_state = "menu"
         self.ui.show_main_menu(self.cfg_a, self.cfg_b)
@@ -288,6 +310,8 @@ class RoboSoccerApp(ShowBase):
         self.screen_state = "garage"
         self.garage_view_mode = "spin"
         self._garage_bot_h = -125.0
+        self._garage_cam_pos = Point3(-0.28, -1.16, 0.95)
+        self._garage_cam_look = Point3(-0.24, 0.0, 0.62)
         cfg = self.cfg_a if team == TEAM_A else self.cfg_b
         self._create_garage_stage()
         self.ui.show_garage(team, cfg, return_to=return_to)
@@ -363,6 +387,7 @@ class RoboSoccerApp(ShowBase):
     def start_second_half(self) -> None:
         if self.referee and self.physics:
             self.ui.hide_halftime_overlay()
+            self.replay.clear()
             self.referee.start_second_half(self.physics)
 
     def finish_repair_timeout(self) -> None:
@@ -564,7 +589,7 @@ class RoboSoccerApp(ShowBase):
         # Direct keyboard polling fallback for Space so replay skip works even if GUI focus swallowed the event
         if self.mouseWatcherNode is not None:
             space_down = self.mouseWatcherNode.isButtonDown(KeyboardButton.space())
-            if space_down and not self._space_was_down:
+            if space_down and not self._space_was_down and not self.ui.is_text_entry_focused():
                 if ref.phase in (MatchReferee.PHASE_GOAL_CELEBRATION, MatchReferee.PHASE_GOAL_REPLAY):
                     self._on_space()
             self._space_was_down = space_down
@@ -574,6 +599,13 @@ class RoboSoccerApp(ShowBase):
             ref.pending_replay_request = False
             if not self.replay.start_playback():
                 ref.finish_goal_replay(phys)
+            else:
+                # Lock replay camera side from final goal-end ball position so camera never flips mid-replay
+                end_ball = self.replay.clip[-1].ball_pos if self.replay.clip else phys.ball_np.getPos()
+                self._replay_side_x = 1.0 if end_ball.x >= 0.0 else -1.0
+                self._replay_side_y = -1.0 if end_ball.y >= 0.0 else 1.0
+                self._replay_cam_pos = None
+                self._replay_cam_look = None
 
         # 1. Replay Playback Mode
         if ref.phase == MatchReferee.PHASE_GOAL_REPLAY:
@@ -582,10 +614,12 @@ class RoboSoccerApp(ShowBase):
             self.fx.update(dt)
             frame = self.replay.step_playback(dt)
             if frame is None:
+                self._match_cam_pos = None
+                self._match_cam_look = None
                 ref.finish_goal_replay(phys)
             else:
                 self._apply_replay_frame(frame)
-                self._update_replay_camera(frame.ball_pos)
+                self._update_replay_camera(frame.ball_pos, dt)
             self._update_hud_and_audio_events()
             return task.cont
 
@@ -862,12 +896,73 @@ class RoboSoccerApp(ShowBase):
         self.camera.setPos(self._garage_cam_pos)
         self.camera.lookAt(self._garage_cam_look)
 
-    def _update_replay_camera(self, ball_pos: Point3) -> None:
-        side_x = 1.0 if ball_pos.x >= 0 else -1.0
-        cam_x = ball_pos.x - side_x * 0.85
-        cam_y = -1.15 if ball_pos.y >= 0 else 1.15
-        self.camera.setPos(cam_x, cam_y, 0.68)
-        self.camera.lookAt(ball_pos.x, ball_pos.y, 0.06)
+    def _update_replay_camera(self, ball_pos: Point3, dt: float = 1.0 / 60.0) -> None:
+        cam_x = max(-2.6, min(2.6, ball_pos.x - self._replay_side_x * 0.85))
+        cam_y = self._replay_side_y * 1.18
+        des_pos = Point3(cam_x, cam_y, 0.72)
+        des_look = Point3(ball_pos.x, ball_pos.y, 0.06)
+        if self._replay_cam_pos is None or self._replay_cam_look is None:
+            self._replay_cam_pos = des_pos
+            self._replay_cam_look = des_look
+        else:
+            blend = min(1.0, dt * 8.0)
+            self._replay_cam_pos = self._replay_cam_pos + (des_pos - self._replay_cam_pos) * blend
+            self._replay_cam_look = self._replay_cam_look + (des_look - self._replay_cam_look) * blend
+        self.camera.setPos(self._replay_cam_pos)
+        self.camera.lookAt(self._replay_cam_look)
+
+    def _compute_chase_camera(self, bot) -> tuple[Point3, Point3]:
+        """Compute Behind-Bot Chase camera position & look target with goal-roof, wall, and table clearance."""
+        p = bot.np.getPos()
+        fwd = bot.forward_vec()
+        fwd.z = 0.0
+        if fwd.lengthSquared() < 1e-4:
+            fwd = Vec3(1, 0, 0)
+        fwd.normalize()
+
+        # Pull chase distance slightly tighter and lift elevation when backed near/into either goal box
+        in_goal_corridor = abs(p.y) < (GOAL_HALF_W + 0.36)
+        near_end_goal = in_goal_corridor and abs(p.x) > (ARENA_HALF_L - 0.38)
+        chase_dist = 0.85
+        chase_z = 0.52
+
+        des = p - fwd * chase_dist + Vec3(0.0, 0.0, chase_z)
+
+        # Prevent clipping/peeking into goal box roof (z ~ 0.18 m) or crossbar when backed into/near goal
+        cam_behind_goal = abs(des.x) > (ARENA_HALF_L - 0.08) and abs(des.y) < (GOAL_HALF_W + 0.45)
+        if near_end_goal or cam_behind_goal:
+            # Smooth factor 0..1 based on how far behind the goal line the camera wants to sit
+            over_x = max(0.0, abs(des.x) - (ARENA_HALF_L - 0.20))
+            goal_t = min(1.0, over_x / (GOAL_DEPTH + 0.45))
+            if near_end_goal:
+                goal_t = max(goal_t, min(1.0, (abs(p.x) - (ARENA_HALF_L - 0.38)) / 0.38))
+            chase_dist = 0.85 - 0.22 * goal_t
+            chase_z = 0.52 + 0.44 * goal_t
+            des = p - fwd * chase_dist + Vec3(0.0, 0.0, chase_z)
+            # Keep camera from retreating too far behind the goal back wall
+            max_goal_cam_x = ARENA_HALF_L + GOAL_DEPTH + 0.32
+            if abs(des.x) > max_goal_cam_x:
+                des.x = math.copysign(max_goal_cam_x, des.x)
+
+        # Gentle lift when camera sits outside arena perimeter walls so 5-inch walls don't block bot view
+        if abs(des.x) > ARENA_HALF_L or abs(des.y) > ARENA_HALF_W:
+            des.z = max(des.z, 0.62)
+
+        # Clear the north-side referee table (x in [-0.6, 0.6], y in [1.79, 2.34], z = 0.54)
+        if des.y > (ARENA_HALF_W + 0.55) and abs(des.x) < 0.82:
+            des.z = max(des.z, 0.88)
+
+        # Clamp strictly within hall bounds and safe floor clearance
+        des.x = max(-3.8, min(3.8, des.x))
+        des.y = max(-3.5, min(3.5, des.y))
+        des.z = max(0.42, des.z)
+
+        look = Point3(
+            max(-(ARENA_HALF_L + 0.15), min(ARENA_HALF_L + 0.15, p.x + fwd.x * 0.45)),
+            max(-ARENA_HALF_W, min(ARENA_HALF_W, p.y + fwd.y * 0.45)),
+            max(0.05, p.z + 0.05),
+        )
+        return des, look
 
     def _update_match_camera(self, dt: float) -> None:
         if not self.physics:
@@ -876,45 +971,45 @@ class RoboSoccerApp(ShowBase):
         mode = CAMERA_MODES[self.camera_idx]
 
         if mode == "Sideline Broadcast":
-            # Classic operator sideline view like the YouTube Short, showing both goals clearly
-            target_x = bp.x * 0.22
-            cur = self.camera.getPos()
-            des = Point3(target_x, -3.05, 2.15)
-            blend = min(1.0, dt * 6.0)
-            self.camera.setPos(cur + (des - cur) * blend)
-            self.camera.lookAt(bp.x * 0.28, bp.y * 0.16, 0.04)
+            # Classic operator sideline view showing both goals clearly
+            des_pos = Point3(bp.x * 0.22, -3.05, 2.15)
+            des_look = Point3(bp.x * 0.28, bp.y * 0.16, 0.04)
+            pos_rate, look_rate = 6.0, 8.0
 
         elif mode == "Goalpost Eye-Level":
             # Slightly elevated standing view (~2.15m) behind YOUR Team A goalpost (-X),
             # clearly showing both your own goalpost in the foreground and the enemy goalpost ahead!
-            cur = self.camera.getPos()
-            des = Point3(-3.50, bp.y * 0.12, 2.15)
-            blend = min(1.0, dt * 6.0)
-            self.camera.setPos(cur + (des - cur) * blend)
-            self.camera.lookAt(-0.18, bp.y * 0.14, 0.04)
+            des_pos = Point3(-3.50, bp.y * 0.12, 2.15)
+            des_look = Point3(-0.18, bp.y * 0.14, 0.04)
+            pos_rate, look_rate = 6.0, 8.0
 
         else:
-            # Behind-Bot Chase (tracks Team A)
-            bot = self.physics.bots[TEAM_A]
-            p = bot.np.getPos()
-            fwd = bot.forward_vec()
-            fwd.z = 0.0
-            if fwd.lengthSquared() < 1e-4:
-                fwd = Vec3(1, 0, 0)
-            fwd.normalize()
-            des = p - fwd * 0.85 + Vec3(0.0, 0.0, 0.52)
-            cur = self.camera.getPos()
-            blend = min(1.0, dt * 8.5)
-            self.camera.setPos(cur + (des - cur) * blend)
-            self.camera.lookAt(p + fwd * 0.45 + Vec3(0.0, 0.0, 0.05))
+            # Behind-Bot Chase (tracks Team A) with goal-roof & obstacle clearance
+            des_pos, des_look = self._compute_chase_camera(self.physics.bots[TEAM_A])
+            pos_rate, look_rate = 8.5, 11.0
 
-        # Apply subtle damped camera shake on heavy metal-on-metal or wall rams (always decays!)
+        if self._match_cam_pos is None:
+            self._match_cam_pos = Point3(self.camera.getPos())
+        if self._match_cam_look is None:
+            self._match_cam_look = des_look
+
+        pos_blend = min(1.0, dt * pos_rate)
+        look_blend = min(1.0, dt * look_rate)
+        self._match_cam_pos = self._match_cam_pos + (des_pos - self._match_cam_pos) * pos_blend
+        self._match_cam_look = self._match_cam_look + (des_look - self._match_cam_look) * look_blend
+
+        # Apply subtle damped camera shake additively on top of unshaken base position (always decays!)
+        shake_offset = Vec3(0.0, 0.0, 0.0)
         if self._shake_trauma > 0.01:
             amp = 0.042 * (self._shake_trauma ** 2)
-            ox = math.sin(self.sim_time * 58.0) * amp
-            oy = math.cos(self.sim_time * 47.0) * amp
-            oz = math.sin(self.sim_time * 66.0) * amp * 0.55
-            self.camera.setPos(self.camera.getPos() + Vec3(ox, oy, oz))
+            shake_offset = Vec3(
+                math.sin(self.sim_time * 58.0) * amp,
+                math.cos(self.sim_time * 47.0) * amp,
+                math.sin(self.sim_time * 66.0) * amp * 0.55,
+            )
             self._shake_trauma = max(0.0, self._shake_trauma - dt * 3.8)
         else:
             self._shake_trauma = 0.0
+
+        self.camera.setPos(self._match_cam_pos + shake_offset)
+        self.camera.lookAt(self._match_cam_look)

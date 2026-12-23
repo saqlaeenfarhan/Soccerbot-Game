@@ -341,7 +341,8 @@ def build_arena_visuals(parent: NodePath, textures: Dict[str, Texture]) -> NodeP
     # Overhead lighting truss beam (raised high at z=7.8m so vertical Top-Down camera has clear view)
     make_box(root, "truss_beam", (5.6, 0.14, 0.14), pos=(0, 0, 7.85), color=(0.24, 0.26, 0.30, 1.0))
     for lx in (-1.6, 0.0, 1.6):
-        make_box(root, f"lamp_{lx}", (0.36, 0.22, 0.06), pos=(lx, 0, 7.75), color=(0.98, 0.99, 1.0, 1.0))
+        lamp = make_box(root, f"lamp_{lx}", (0.36, 0.22, 0.06), pos=(lx, 0, 7.75), color=(0.98, 0.99, 1.0, 1.0))
+        lamp.setLightOff(1)
 
     # Restricted operator area tape around the arena (yellow/black floor lines)
     tape_col = (0.88, 0.72, 0.12, 1.0)
@@ -451,14 +452,22 @@ def build_arena_visuals(parent: NodePath, textures: Dict[str, Texture]) -> NodeP
         dark_wood = (0.16, 0.13, 0.11, 1.0)
         # Floor of goal box
         make_box(root, f"gbox_floor_{end_name}", (GOAL_DEPTH, GOAL_WIDTH, 0.02), pos=(box_cx, 0, -0.01), color=(0.22, 0.22, 0.24, 1.0))
-        # Back wall of goal box
+        # Back wall of goal box + subtle inner net grid ribs
+        back_x = sign_x * (ARENA_HALF_L + GOAL_DEPTH + 0.015)
         make_box(
             root,
             f"gbox_back_{end_name}",
             (0.03, GOAL_WIDTH + 0.04, GOAL_HEIGHT + 0.02),
-            pos=(sign_x * (ARENA_HALF_L + GOAL_DEPTH + 0.015), 0, (GOAL_HEIGHT + 0.02) * 0.5),
+            pos=(back_x, 0, (GOAL_HEIGHT + 0.02) * 0.5),
             color=dark_wood,
         )
+        net_x = sign_x * (ARENA_HALF_L + GOAL_DEPTH - 0.002)
+        net_col = (0.42, 0.45, 0.50, 1.0)
+        for ni in range(-3, 4):
+            ny = ni * (GOAL_WIDTH / 8.0)
+            make_box(root, f"gnet_v_{end_name}_{ni}", (0.004, 0.004, GOAL_HEIGHT), pos=(net_x, ny, GOAL_HEIGHT * 0.5), color=net_col)
+        for nz in (0.04, 0.08, 0.12):
+            make_box(root, f"gnet_h_{end_name}_{nz:.2f}", (0.004, GOAL_WIDTH - 0.01, 0.004), pos=(net_x, 0.0, nz), color=net_col)
         # Side walls of goal box
         for y_sign in (-1.0, 1.0):
             make_box(
@@ -810,6 +819,7 @@ def build_bot_visual(
         ant.setP(tilt)
     status_led = make_sphere(root, "status_led", 0.0075, rings=8, sectors=10, color=(0.2, 1.0, 0.35, 1.0))
     status_led.setPos(-L * 0.06, -inner_w * 0.30, cowl_peak_z + 0.012)
+    status_led.setLightOff(1)
 
     # Rear "NO REAR-HIT" hazard bumper bar (clearly marks the rulebook rear foul zone)
     make_box(

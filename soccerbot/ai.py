@@ -38,7 +38,17 @@ class SoccerBotAI:
         self._stuck_timer: float = 0.0
         self._unstuck_timer: float = 0.0
         self._unstuck_dir: float = 1.0
+        self._progress_pos: Tuple[float, float] = (0.0, 0.0)
+        self._progress_timer: float = 0.0
         self._time: float = 0.0
+
+    def _safe_loop_side_y(self, my_y: float, ball_y: float) -> float:
+        """Choose a loop-around Y offset that stays clear of the North/South walls."""
+        if ball_y > ARENA_HALF_W - 0.38:
+            return -0.34
+        if ball_y < -(ARENA_HALF_W - 0.38):
+            return 0.34
+        return 0.34 if my_y >= ball_y else -0.34
 
     def compute_tracks(
         self,
@@ -69,30 +79,55 @@ class SoccerBotAI:
         defend_x = -ARENA_HALF_L + 0.24 if self.team == TEAM_A else (ARENA_HALF_L - 0.24)
         attack_sign = 1.0 if self.team == TEAM_A else -1.0
 
-        # Wall / corner unstuck recovery
+        # Wall / corner / progress-based unstuck recovery
         if self._unstuck_timer > 0.0:
             self._unstuck_timer -= dt
-            return mix_rc_to_tracks(-0.72, self._unstuck_dir * 0.65)
+            return mix_rc_to_tracks(-0.76, self._unstuck_dir * 0.72)
 
-        near_wall = abs(my_pos.x) > ARENA_HALF_L - 0.19 or abs(my_pos.y) > ARENA_HALF_W - 0.19
-        if near_wall and bot.speed_mps() < 0.12 and (abs(bot.last_cmd_l) + abs(bot.last_cmd_r)) > 0.5:
+        near_wall = (
+            abs(my_pos.x) > ARENA_HALF_L - 0.25
+            or abs(my_pos.y) > ARENA_HALF_W - 0.25
+            or bot.wall_contact_active
+        )
+        cmd_effort = abs(bot.last_cmd_l) + abs(bot.last_cmd_r)
+        if near_wall and bot.speed_mps() < 0.14 and cmd_effort > 0.45:
             self._stuck_timer += dt
-            if self._stuck_timer > 0.75:
-                self._stuck_timer = 0.0
-                self._unstuck_timer = 0.55
-                self._unstuck_dir = 1.0 if my_pos.y < 0 else -1.0
-                return mix_rc_to_tracks(-0.72, self._unstuck_dir * 0.65)
         else:
             self._stuck_timer = max(0.0, self._stuck_timer - dt * 2.0)
 
+        # Progress check catches bots wedged against corners, goalposts, or opponent
+        self._progress_timer += dt
+        if self._progress_timer >= 0.45:
+            moved = math.hypot(my_pos.x - self._progress_pos[0], my_pos.y - self._progress_pos[1])
+            self._progress_pos = (my_pos.x, my_pos.y)
+            self._progress_timer = 0.0
+            if moved < 0.055 and cmd_effort > 0.55:
+                self._stuck_timer += 0.42
+
+        if self._stuck_timer > 0.72:
+            self._stuck_timer = 0.0
+            self._unstuck_timer = 0.55
+            # Steer so reversing swings nose cleanly toward arena center
+            to_center_angle = math.atan2(-my_pos.y, -my_pos.x)
+            center_err = _wrap_angle(to_center_angle - my_heading)
+            self._unstuck_dir = 1.0 if center_err >= 0.0 else -1.0
+            return mix_rc_to_tracks(-0.76, self._unstuck_dir * 0.72)
+
         # Predict ball short horizon
         lead = diff_cfg["aim_lead"]
-        pred_bx = max(-ARENA_HALF_L + 0.08, min(ARENA_HALF_L - 0.08, ball_pos.x + ball_vel.x * lead))
-        pred_by = max(-ARENA_HALF_W + 0.08, min(ARENA_HALF_W - 0.08, ball_pos.y + ball_vel.y * lead))
+        pred_bx = max(-ARENA_HALF_L + 0.06, min(ARENA_HALF_L - 0.06, ball_pos.x + ball_vel.x * lead))
+        pred_by = max(-ARENA_HALF_W + 0.06, min(ARENA_HALF_W - 0.06, ball_pos.y + ball_vel.y * lead))
+
+        # Aim slightly away from opponent goalie when shooting on open goal (Competitor/Champion)
+        goal_aim_y = 0.0
+        if self.difficulty != "Rookie":
+            opp_near_goal = (opp_pos.x * attack_sign) > ARENA_HALF_L - 0.55 and abs(opp_pos.y) < GOAL_HALF_W * 1.4
+            if opp_near_goal:
+                goal_aim_y = -GOAL_HALF_W * 0.55 if opp_pos.y >= 0.0 else GOAL_HALF_W * 0.55
 
         # Vector from ball to target opponent goal
         gx = attack_x - pred_bx
-        gy = 0.0 - pred_by
+        gy = goal_aim_y - pred_by
         gdist = math.hypot(gx, gy) + 1e-5
         gx /= gdist
         gy /= gdist
@@ -101,21 +136,48 @@ class SoccerBotAI:
         dist_ball = math.hypot(pred_bx - my_pos.x, pred_by - my_pos.y)
         opp_dist_ball = math.hypot(pred_bx - opp_pos.x, pred_by - opp_pos.y)
         ball_in_our_half = (pred_bx * attack_sign) < -0.15
+        on_wrong_side = ((my_pos.x - pred_bx) * attack_sign) > 0.08
+        ball_in_corner = abs(pred_bx) > ARENA_HALF_L - 0.22 and abs(pred_by) > ARENA_HALF_W - 0.22
+        ball_on_sideline = abs(pred_by) > ARENA_HALF_W - 0.10
 
-        if self.playstyle == "Defensive Blocker":
+        if ball_in_corner:
+            # Corner-dig maneuver: drive cleanly into the ball's inward edge, then spin-flick it out of the 90-deg corner!
+            sx = -1.0 if pred_bx > 0.0 else 1.0
+            sy = -1.0 if pred_by > 0.0 else 1.0
+            if dist_ball < 0.21:
+                # Close enough to hook/flick the ball out of the corner with our bracket wing
+                # Choose spin direction that sweeps the ball toward arena interior / opponent goal
+                to_ball_angle = math.atan2(pred_by - my_pos.y, pred_bx - my_pos.x)
+                to_out_angle = math.atan2(sy * 0.65, attack_sign * 0.75)
+                sweep_dir = 1.0 if _wrap_angle(to_out_angle - to_ball_angle) >= 0.0 else -1.0
+                cap = diff_cfg["speed_cap"]
+                return mix_rc_to_tracks(0.18 * cap, sweep_dir * min(1.0, cap + 0.10))
+            else:
+                # Approach the ball's inner corner edge so we don't jam dead-square into the vertex
+                tx = pred_bx + sx * 0.04
+                ty = pred_by + sy * 0.04
+        elif self.playstyle == "Defensive Blocker":
             if ball_in_our_half and opp_dist_ball < dist_ball + 0.15:
                 # Shadow directly between ball and our goal center
                 tx = defend_x + (pred_bx - defend_x) * 0.35
                 ty = max(-GOAL_HALF_W * 1.15, min(GOAL_HALF_W * 1.15, pred_by * 0.85))
+            elif on_wrong_side and self.difficulty != "Rookie":
+                side_y = self._safe_loop_side_y(my_pos.y, pred_by)
+                tx = pred_bx - attack_sign * 0.26
+                ty = pred_by + side_y
             else:
                 # Approach safely behind ball to clear & score
-                behind = 0.24 if dist_ball > 0.32 else 0.05
+                behind = 0.24 if dist_ball > 0.32 else 0.04
                 tx = pred_bx - gx * behind
                 ty = pred_by - gy * behind
 
         elif self.playstyle == "Aggressive Rammer":
-            # Contest opponent aggressively if opponent has ball on their side, else charge straight through ball
-            if opp_dist_ball < 0.24 and dist_ball > 0.22:
+            if on_wrong_side and ball_in_our_half and self.difficulty != "Rookie":
+                # Avoid blasting ball into our own goal when chasing back
+                side_y = self._safe_loop_side_y(my_pos.y, pred_by)
+                tx = pred_bx - attack_sign * 0.26
+                ty = pred_by + side_y
+            elif opp_dist_ball < 0.24 and dist_ball > 0.22:
                 # Aim for the ball/flank of opponent to knock ball loose
                 tx = pred_bx - gx * 0.10
                 ty = pred_by - gy * 0.10
@@ -126,46 +188,64 @@ class SoccerBotAI:
 
         else:
             # U-Cradle Striker: carefully line up behind ball on shot axis, then cradle & drive into goal
-            # Check if we are currently on the wrong side of the ball (between ball and target goal)
-            on_wrong_side = ((my_pos.x - pred_bx) * attack_sign) > 0.08
             if on_wrong_side:
-                # Loop around ball to avoid own-goal pushes
-                side_y = 0.34 if my_pos.y >= pred_by else -0.34
+                # Loop around ball on the open side to avoid own-goal pushes & wall pins
+                side_y = self._safe_loop_side_y(my_pos.y, pred_by)
                 tx = pred_bx - attack_sign * 0.28
-                ty = max(-ARENA_HALF_W + 0.18, min(ARENA_HALF_W - 0.18, pred_by + side_y))
+                ty = pred_by + side_y
             else:
                 # Align neatly behind ball, then drive straight through when lined up
                 dot_align = ((pred_bx - my_pos.x) * gx + (pred_by - my_pos.y) * gy) / (dist_ball + 1e-5)
                 if dist_ball < 0.28 and dot_align > 0.78:
-                    # Ball is cradled in front! Drive straight toward goal!
+                    # Ball is cradled in front! Drive straight toward open goal!
                     tx = attack_x
-                    ty = 0.0
+                    ty = goal_aim_y
                 else:
                     behind = min(0.30, max(0.10, dist_ball * 0.55))
                     tx = pred_bx - gx * behind
                     ty = pred_by - gy * behind
 
-        # Clamp target comfortably inside arena walls
-        tx = max(-ARENA_HALF_L + 0.14, min(ARENA_HALF_L - 0.14, tx))
-        ty = max(-ARENA_HALF_W + 0.14, min(ARENA_HALF_W - 0.14, ty))
+        # Keep sideline approaches slightly inside the wall so we sweep the ball instead of pinning it
+        if ball_on_sideline and not ball_in_corner and dist_ball < 0.26 and not on_wrong_side:
+            inward_y = -1.0 if pred_by > 0.0 else 1.0
+            ty = pred_by + inward_y * 0.05
+
+        # Subtle kickoff angle offset so symmetrical AI vs AI kickoffs deflect into lively open play
+        if abs(pred_bx) < 0.08 and abs(pred_by) < 0.08 and ball_vel.length() < 0.12 and dist_ball < 0.65:
+            kickoff_y = 0.045 if self.team == TEAM_A else -0.035
+            if self.playstyle == "Aggressive Rammer":
+                kickoff_y = -kickoff_y
+            ty += kickoff_y
 
         # Rear-hit foul avoidance (Competitor & Champion):
-        # If opponent is right in front of us facing away from us, sidestep so we don't rear-end them!
+        # If opponent is right in front of us facing away from us, sidestep & ease throttle so we don't rear-end them!
+        foul_brake = 1.0
         if diff_cfg["avoid_foul"]:
             to_opp_x = opp_pos.x - my_pos.x
             to_opp_y = opp_pos.y - my_pos.y
             d_opp = math.hypot(to_opp_x, to_opp_y)
-            if 0.18 < d_opp < 0.52:
+            if 0.14 < d_opp < 0.54:
                 opp_fwd = opponent.forward_vec()
                 n_ox, n_oy = to_opp_x / d_opp, to_opp_y / d_opp
-                opp_facing_away = (n_ox * opp_fwd.x + n_oy * opp_fwd.y) > 0.55
-                in_my_path = (n_ox * my_fwd.x + n_oy * my_fwd.y) > 0.55
+                opp_facing_away = (n_ox * opp_fwd.x + n_oy * opp_fwd.y) > 0.52
+                in_my_path = (n_ox * my_fwd.x + n_oy * my_fwd.y) > 0.54
                 if opp_facing_away and in_my_path:
                     # Offset perpendicular to opponent to flank cleanly without rear-ending
                     perp_x, perp_y = -n_oy, n_ox
                     side = 1.0 if (perp_x * (pred_bx - my_pos.x) + perp_y * (pred_by - my_pos.y)) >= 0 else -1.0
-                    tx = my_pos.x + (n_ox * 0.30 + perp_x * side * 0.42)
-                    ty = my_pos.y + (n_oy * 0.30 + perp_y * side * 0.42)
+                    # Flip flank side if chosen flank pushes straight into a boundary wall
+                    cand_x = my_pos.x + (n_ox * 0.26 + perp_x * side * 0.42)
+                    cand_y = my_pos.y + (n_oy * 0.26 + perp_y * side * 0.42)
+                    if abs(cand_x) > ARENA_HALF_L - 0.16 or abs(cand_y) > ARENA_HALF_W - 0.16:
+                        side = -side
+                    tx = my_pos.x + (n_ox * 0.26 + perp_x * side * 0.42)
+                    ty = my_pos.y + (n_oy * 0.26 + perp_y * side * 0.42)
+                    if d_opp < 0.34:
+                        foul_brake = 0.62
+
+        # Clamp target comfortably inside arena walls (after foul-avoidance offset too!)
+        tx = max(-ARENA_HALF_L + 0.14, min(ARENA_HALF_L - 0.14, tx))
+        ty = max(-ARENA_HALF_W + 0.14, min(ARENA_HALF_W - 0.14, ty))
 
         # Steering & throttle controller
         dx = tx - my_pos.x
@@ -182,6 +262,8 @@ class SoccerBotAI:
             throttle = 0.42
         else:
             throttle = 1.0
+
+        throttle *= foul_brake
 
         # Battery conservation when battery gets low (<30%) on smart tiers
         cap = diff_cfg["speed_cap"]

@@ -126,7 +126,7 @@ class InputManager:
         "repair": ("face_y", "y"),
         "camera": ("rshoulder",),
         "mute": ("lshoulder",),
-        "pause": ("start", "menu"),
+        "pause": ("start", "menu", "options"),
         "dpad_up": ("dpad_up",),
         "dpad_down": ("dpad_down",),
         "dpad_left": ("dpad_left",),
@@ -163,6 +163,16 @@ class InputManager:
             self.base.accept(f"{k}-up", self._on_key, [k, False])
         # Also detect mouse clicks / general UI keyboard activity as keyboard-mouse usage
         self.base.accept("mouse1", self.mark_keyboard_used)
+        # Clear held keys if the OS window loses focus (prevents stuck drive keys after Alt-Tab)
+        self.base.accept("window-event", self._on_window_event)
+
+    def _on_window_event(self, win) -> None:
+        try:
+            if win is not None and not win.getProperties().getForeground():
+                self.pressed.clear()
+                self.reset_nav_repeat()
+        except Exception:
+            pass
 
     def mark_keyboard_used(self) -> None:
         self.active_input_source = "keyboard"
@@ -252,6 +262,8 @@ class InputManager:
         """Poll all connected gamepads for rising-edge button actions and D-Pad/Left-Stick nav repeats."""
         events: List[PadAction] = []
         for idx, dev in enumerate(self.gamepads):
+            if hasattr(dev, "connected") and not dev.connected:
+                continue
             prev = self._prev_buttons.setdefault(idx, {})
 
             # 1. Discrete face/shoulder/start buttons (rising edge only)
@@ -263,18 +275,19 @@ class InputManager:
                     events.append(PadAction(pad_idx=idx, action=action))
                 prev[action] = down
 
-            # 2. Directional navigation: D-Pad + Left Stick (rising edge + smooth hold-to-repeat)
+            # 2. Directional navigation: D-Pad + Left Stick (dominant axis avoids diagonal slider bleed)
             lx = self._read_axis(dev, InputDevice.Axis.left_x)
             ly = self._read_axis(dev, InputDevice.Axis.left_y)
             rx = self._read_axis(dev, InputDevice.Axis.right_x)
             ry = self._read_axis(dev, InputDevice.Axis.right_y)
             if max(abs(lx), abs(ly), abs(rx), abs(ry)) > 0.16:
                 self.active_input_source = "gamepad"
+            ls_vert = abs(ly) >= abs(lx)
             nav_states = {
-                "nav_up": self._is_btn_down(dev, self.BUTTON_CANDIDATES["dpad_up"]) or ly > 0.58,
-                "nav_down": self._is_btn_down(dev, self.BUTTON_CANDIDATES["dpad_down"]) or ly < -0.58,
-                "nav_left": self._is_btn_down(dev, self.BUTTON_CANDIDATES["dpad_left"]) or lx < -0.58,
-                "nav_right": self._is_btn_down(dev, self.BUTTON_CANDIDATES["dpad_right"]) or lx > 0.58,
+                "nav_up": self._is_btn_down(dev, self.BUTTON_CANDIDATES["dpad_up"]) or (ls_vert and ly > 0.58),
+                "nav_down": self._is_btn_down(dev, self.BUTTON_CANDIDATES["dpad_down"]) or (ls_vert and ly < -0.58),
+                "nav_left": self._is_btn_down(dev, self.BUTTON_CANDIDATES["dpad_left"]) or (not ls_vert and lx < -0.58),
+                "nav_right": self._is_btn_down(dev, self.BUTTON_CANDIDATES["dpad_right"]) or (not ls_vert and lx > 0.58),
             }
             for nav_act, is_down in nav_states.items():
                 if is_down:
@@ -312,6 +325,8 @@ class InputManager:
         if pad_idx >= len(self.gamepads):
             return (0.0, 0.0)
         dev = self.gamepads[pad_idx]
+        if hasattr(dev, "connected") and not dev.connected:
+            return (0.0, 0.0)
         lx = self._read_axis(dev, InputDevice.Axis.left_x)
         ly = self._read_axis(dev, InputDevice.Axis.left_y)
         rx = self._read_axis(dev, InputDevice.Axis.right_x)

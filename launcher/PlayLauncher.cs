@@ -257,6 +257,21 @@ namespace RoboSoccerLauncher
                     return candidate;
                 }
             }
+
+            // Fallback: check standard per-user Windows Python install folders when not on PATH
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(localAppData))
+            {
+                string[] versions = new[] { "Python313", "Python312", "Python311", "Python310" };
+                foreach (string ver in versions)
+                {
+                    string exePath = Path.Combine(localAppData, "Programs", "Python", ver, "python.exe");
+                    if (File.Exists(exePath) && IsSupportedPython(exePath, "", baseDir))
+                    {
+                        return new PythonSpec { FileName = exePath, PrefixArgs = "", DisplayName = ver };
+                    }
+                }
+            }
             return null;
         }
 
@@ -351,6 +366,7 @@ namespace RoboSoccerLauncher
                 CreateNoWindow = true,
                 RedirectStandardError = true
             };
+            psi.EnvironmentVariables["PYTHONUTF8"] = "1";
 
             try
             {

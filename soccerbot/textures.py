@@ -66,9 +66,14 @@ def _make_arena_floor(path: Path) -> None:
     line_col = (24, 26, 30)
     lw = 8
 
-    # Perimeter inset boundary line
+    # Perimeter inset boundary line + subtle corner quadrant arcs
     pad = 26
     draw.rectangle([pad, pad, w - pad, h - pad], outline=line_col, width=lw)
+    ca = 46
+    draw.arc([pad - ca, pad - ca, pad + ca, pad + ca], start=0, end=90, fill=line_col, width=5)
+    draw.arc([w - pad - ca, pad - ca, w - pad + ca, pad + ca], start=90, end=180, fill=line_col, width=5)
+    draw.arc([pad - ca, h - pad - ca, pad + ca, h - pad + ca], start=270, end=360, fill=line_col, width=5)
+    draw.arc([w - pad - ca, h - pad - ca, w - pad + ca, h - pad + ca], start=180, end=270, fill=line_col, width=5)
 
     # Halfway line
     draw.line([(cx, pad), (cx, h - pad)], fill=line_col, width=lw)
@@ -158,18 +163,38 @@ def _make_hall_floor(path: Path) -> None:
 
 
 def _make_ball_texture(path: Path) -> None:
-    """White competition ball (~7 cm) with subtle panel seam so spin is visible."""
+    """High-contrast competition soccer ball (~7 cm) with dark panel patches so spin pops on white floor."""
     w, h = 512, 256
     rng = np.random.default_rng(55)
-    arr = np.clip(246 + rng.integers(-6, 5, size=(h, w, 3)), 232, 255).astype(np.uint8)
+    arr = np.clip(244 + rng.integers(-5, 5, size=(h, w, 3)), 232, 252).astype(np.uint8)
     img = Image.fromarray(arr, mode="RGB")
     draw = ImageDraw.Draw(img)
-    # Subtle matte gray/blue competition stripes to make ball rotation readable
-    draw.line([(0, h // 2), (w, h // 2)], fill=(198, 204, 214), width=5)
-    draw.line([(w // 4, 0), (w // 4, h)], fill=(208, 214, 222), width=4)
-    draw.line([(3 * w // 4, 0), (3 * w // 4, h)], fill=(208, 214, 222), width=4)
-    for cx in (w // 8, 5 * w // 8):
-        draw.ellipse([cx - 18, h // 2 - 18, cx + 18, h // 2 + 18], outline=(165, 175, 190), width=3)
+    seam_col = (58, 68, 86)
+    patch_col = (28, 36, 52)
+    accent_col = (224, 152, 24)
+
+    # Crisp dark equator & meridian panel seams so ball stands out clearly on matte white board
+    draw.line([(0, h // 2), (w, h // 2)], fill=seam_col, width=6)
+    draw.line([(0, h // 2 - 4), (w, h // 2 - 4)], fill=accent_col, width=2)
+    for mx in (w // 4, 3 * w // 4):
+        draw.line([(mx, 0), (mx, h)], fill=seam_col, width=5)
+
+    # Classic soccer pentagon-style dark slate patches around mid-latitudes & poles for unmistakable 3D spin
+    def _draw_pentagon(cx: int, cy: int, r: int) -> None:
+        pts = [
+            (cx + r * math.cos(math.radians(72 * i - 90)), cy + r * math.sin(math.radians(72 * i - 90)))
+            for i in range(5)
+        ]
+        draw.polygon(pts, fill=patch_col, outline=seam_col)
+
+    for cx in (w // 8, 3 * w // 8, 5 * w // 8, 7 * w // 8):
+        _draw_pentagon(cx, h // 2, 22)
+    for cx in (w // 4, 3 * w // 4):
+        _draw_pentagon(cx, h // 4, 18)
+        _draw_pentagon(cx, 3 * h // 4, 18)
+    # Polar caps
+    draw.rectangle([0, 0, w, 18], fill=patch_col)
+    draw.rectangle([0, h - 18, w, h], fill=patch_col)
     img.save(path)
 
 
@@ -189,9 +214,14 @@ def _make_chassis_texture(path: Path) -> None:
     img.save(path)
 
 
+TEXTURE_CACHE_VERSION = "v2"
+
+
 def load_competition_textures(loader, cache_dir: Path) -> Dict[str, Texture]:
     """Generate and load all procedural textures with crisp filtering."""
     cache_dir.mkdir(parents=True, exist_ok=True)
+    ver_file = cache_dir / ".version"
+    force_regen = (not ver_file.exists()) or (ver_file.read_text(encoding="utf-8").strip() != TEXTURE_CACHE_VERSION)
     builders = {
         "arena_floor": _make_arena_floor,
         "wall_banner": _make_wall_banner,
@@ -202,7 +232,7 @@ def load_competition_textures(loader, cache_dir: Path) -> Dict[str, Texture]:
     textures: Dict[str, Texture] = {}
     for name, fn in builders.items():
         fp = cache_dir / f"{name}.png"
-        if not fp.exists():
+        if force_regen or not fp.exists():
             fn(fp)
         tex = loader.loadTexture(Filename.fromOsSpecific(str(fp)))
         if tex is not None:
@@ -213,4 +243,6 @@ def load_competition_textures(loader, cache_dir: Path) -> Dict[str, Texture]:
                 tex.setWrapU(Texture.WM_repeat)
                 tex.setWrapV(Texture.WM_repeat)
             textures[name] = tex
+    if force_regen:
+        ver_file.write_text(TEXTURE_CACHE_VERSION, encoding="utf-8")
     return textures

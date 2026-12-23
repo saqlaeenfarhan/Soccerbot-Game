@@ -5,9 +5,9 @@ A 3D Python desktop simulator built with **Panda3D** and 3D rigid-body physics, 
 ## Features
 
 - **Exact Rulebook Arena & Ball:** 10 × 6 ft matte competition board, 5-inch bannered walls, two 18" × 6" recessed slot goals, and a 200 g / 7 cm round ball inside a university competition hall.
-- **Interactive 3D Bot Garage & JSON Presets:** Choose from 4 archetypes (*NRC Blue Wedge*, *Green U-Cradle Striker*, *Titan Heavy Defender*, *Vortex V-Scoop*) or customize bracket shape (`U-Cradle`, `Low Wedge`, `V-Scoop`, `Heavy Bumper`), bracket length (≤ 20 cm), bracket angle ($\Theta \ge 90^\circ$), ground clearance, wedge height, inward ball pocket depth, chassis dimensions, wheel diameter, total weight (≤ 3.0 kg), motor voltage (12–24 V), tire grip, paint color, and drive mode — all validated live against official competition limits and saveable to `presets/*.json`.
+- **Interactive 3D Bot Garage & JSON Presets:** Choose from 4 archetypes (*NRC Blue Wedge*, *Green U-Cradle Striker*, *Titan Heavy Defender*, *Vortex V-Scoop*) or customize bracket shape (`U-Cradle`, `Low Wedge`, `V-Scoop`, `Heavy Bumper`), bracket length (≤ 20 cm), bracket angle ($\Theta \ge 90^\circ$), ground clearance, wedge height, ball-holding gap, inward ball pocket depth, chassis dimensions, wheel diameter, chassis material (`Steel`, `Aluminum`, `Acrylic`), total weight (≤ 3.0 kg), motor voltage (12–24 V), tire grip, paint color, and drive mode — all validated live against official competition limits and saveable to `presets/*.json`.
 - **Competition Referee & Physics:**
-  - Two **2.5-minute halves** + optional **3-minute pre-match warm-up**
+  - Two **2.5-minute halves** (configurable `1 / 1.5 / 2.5 min` + optional Arcade Fouls `ON/OFF`) + optional **3-minute pre-match warm-up**
   - **+10 points** per goal, **-1 point** per foul (rear-ending opponent from behind or extra resets)
   - **7-second ball deadlock** & **tangled bot** automatic whistle resets
   - **1 free reset** per team per match

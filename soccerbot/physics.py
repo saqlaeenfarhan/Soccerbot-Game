@@ -444,10 +444,10 @@ class BotPhysicsState:
 
         # Strong level-ride pitch/roll stabilization bounded by inertia & dt (prevents Euler over-damping!)
         up = self.up_vec()
-        if up.z > 0.65:
+        if up.z > 0.45:
             tilt_axis = up.cross(Vec3(0, 0, 1))
-            k_p = min(self.cfg.weight_kg * 4.2, 0.35 * i_tilt / (eff_dt * eff_dt))
-            k_d = min(self.cfg.weight_kg * 0.65, 0.55 * i_tilt / eff_dt)
+            k_p = min(self.cfg.weight_kg * 4.6, 0.38 * i_tilt / (eff_dt * eff_dt))
+            k_d = min(self.cfg.weight_kg * 0.72, 0.58 * i_tilt / eff_dt)
             self.body.applyTorque(
                 Vec3(
                     tilt_axis.x * k_p - ang_vel.x * k_d,
@@ -661,7 +661,20 @@ class RoboSoccerPhysics:
 
         self.world.doPhysics(dt, PHYSICS_MAX_SUBSTEPS, PHYSICS_FIXED_DT)
 
-        # Keep ball velocity bounded & mostly grounded (matches video's low-bounce white ball)
+        # Prevent violent single-frame pitch/roll somersaults on crossbar clips or low-FPS steps
+        for bot in self.bots:
+            if bot.up_vec().z > 0.45:
+                av = bot.body.getAngularVelocity()
+                if abs(av.x) > 6.5 or abs(av.y) > 6.5:
+                    bot.body.setAngularVelocity(
+                        Vec3(
+                            max(-6.5, min(6.5, av.x)),
+                            max(-6.5, min(6.5, av.y)),
+                            av.z,
+                        )
+                    )
+
+        # Keep ball velocity bounded & mostly grounded (matches low-bounce competition ball)
         bv = self.ball_body.getLinearVelocity()
         if bv.z > 0.75:
             self.ball_body.setLinearVelocity(Vec3(bv.x, bv.y, 0.75))
@@ -780,8 +793,22 @@ class RoboSoccerPhysics:
         bp = self.ball_np.getPos()
         da = (bot_a.np.getPos() - bp).length()
         db = (bot_b.np.getPos() - bp).length()
-        if (touch_a and touch_b) or (report.bots_in_contact and da < 0.24 and db < 0.24):
+        if (touch_a and touch_b) or (report.bots_in_contact and da < 0.28 and db < 0.28):
             report.both_pushing_ball = True
+
+        # Corner-vertex rattle/flick: if the 7cm ball is wedged motionless in the unreachable 90-deg corner
+        # while a bot actively scrapes/spins right beside it, wall shock + bracket tip dislodges it inward.
+        if (
+            abs(bp.x) > ARENA_HALF_L - BALL_RADIUS - 0.05
+            and abs(bp.y) > ARENA_HALF_W - BALL_RADIUS - 0.05
+            and self.ball_body.getLinearVelocity().length() < 0.14
+        ):
+            for bot, dist_b in ((bot_a, da), (bot_b, db)):
+                if dist_b < 0.26 and (bot.speed_mps() > 0.18 or abs(bot.body.getAngularVelocity().z) > 1.8):
+                    in_x = -1.0 if bp.x > 0.0 else 1.0
+                    in_y = -1.0 if bp.y > 0.0 else 1.0
+                    self.ball_body.applyCentralForce(Vec3(in_x * 1.4, in_y * 1.4, 0.0))
+                    break
 
         for touched, bot, pre_vb in ((touch_a, bot_a, pre_vel_a), (touch_b, bot_b, pre_vel_b)):
             if not touched:
@@ -805,20 +832,25 @@ class RoboSoccerPhysics:
         # 2b. Ball spin-coupled wooden wall rebound (strict 90-degree corners preserved!)
         b_post_v = self.ball_body.getLinearVelocity()
         b_ang = self.ball_body.getAngularVelocity()
-        ball_near_wall = None
+        ball_wall_normals: List[Vec3] = []
         if abs(bp.y) > ARENA_HALF_W - BALL_RADIUS - 0.012:
-            ball_near_wall = Vec3(0.0, -1.0 if bp.y > 0 else 1.0, 0.0)
-        elif abs(bp.x) > ARENA_HALF_L - BALL_RADIUS - 0.012 and abs(bp.y) > GOAL_HALF_W:
-            ball_near_wall = Vec3(-1.0 if bp.x > 0 else 1.0, 0.0, 0.0)
-        if ball_near_wall is not None:
+            ball_wall_normals.append(Vec3(0.0, -1.0 if bp.y > 0 else 1.0, 0.0))
+        if abs(bp.x) > ARENA_HALF_L - BALL_RADIUS - 0.012 and abs(bp.y) > GOAL_HALF_W:
+            ball_wall_normals.append(Vec3(-1.0 if bp.x > 0 else 1.0, 0.0, 0.0))
+        if ball_wall_normals:
             dv_ball = (pre_ball_v - b_post_v).length()
             if dv_ball > 0.35:
                 report.ball_wall_hit_speed = dv_ball
-                # Convert part of ball Z-spin into tangential kick off the wooden wall
-                tang = Vec3(-ball_near_wall.y, ball_near_wall.x, 0.0)
-                kick = b_ang.z * BALL_RADIUS * 0.55
-                self.ball_body.setLinearVelocity(b_post_v + tang * kick)
-                self.ball_body.setAngularVelocity(Vec3(b_ang.x, b_ang.y, b_ang.z * 0.55))
+                # Convert part of ball Z-spin into tangential kick off the wooden wall(s)
+                avg_n = Vec3(0.0, 0.0, 0.0)
+                for wn in ball_wall_normals:
+                    avg_n += wn
+                if avg_n.lengthSquared() > 1e-4:
+                    avg_n.normalize()
+                    tang = Vec3(-avg_n.y, avg_n.x, 0.0)
+                    kick = b_ang.z * BALL_RADIUS * 0.55
+                    self.ball_body.setLinearVelocity(b_post_v + tang * kick)
+                    self.ball_body.setAngularVelocity(Vec3(b_ang.x, b_ang.y, b_ang.z * 0.55))
 
         # 3. Exact Metal-on-Wood Wall Sliding, Glancing Deflection, & Hard Wall Thuds
         for idx, bot in enumerate(self.bots):
@@ -826,14 +858,14 @@ class RoboSoccerPhysics:
             post_v = bot.body.getLinearVelocity()
 
             # Exact 3D contact test against every wooden boundary wall (detects wedge tips, flanks & corners!)
-            wall_n = None
+            touching_normals: List[Vec3] = []
             for wall_body, inward_n in self.wall_normals:
                 if self.world.contactTestPair(bot.body, wall_body).getNumContacts() > 0:
-                    wall_n = inward_n
-                    break
+                    touching_normals.append(inward_n)
 
-            bot.wall_contact_active = wall_n is not None
-            if wall_n is not None:
+            bot.wall_contact_active = len(touching_normals) > 0
+            if len(touching_normals) == 1:
+                wall_n = touching_normals[0]
                 tang = Vec3(-wall_n.y, wall_n.x, 0.0)
                 pre_vn = pre_v.dot(-wall_n)       # Speed approaching wall (>0 = slamming into wall)
                 pre_vt = pre_v.dot(tang)          # Tangential speed along wooden wall
@@ -878,6 +910,31 @@ class RoboSoccerPhysics:
                     report.wall_hit_speeds[idx] = normal_dv
                     if apply_damage and normal_dv > 1.55:
                         bot.integrity = max(0.0, bot.integrity - (normal_dv - 1.45) * 3.0)
+            elif len(touching_normals) >= 2:
+                # Bot is touching two walls in a 90-degree corner: deflect nose gently away from vertex,
+                # never boosting deeper into the perpendicular wall.
+                corner_n = Vec3(0.0, 0.0, 0.0)
+                for wn in touching_normals:
+                    corner_n += wn
+                if corner_n.lengthSquared() > 1e-4:
+                    corner_n.normalize()
+                    pre_vn = pre_v.dot(-corner_n)
+                    post_vn = post_v.dot(corner_n)
+                    # Gentle corner unpinning torque when nose is driven straight into the 90-deg vertex
+                    fwd = bot.forward_vec()
+                    fwd_h = Vec3(fwd.x, fwd.y, 0.0)
+                    if fwd_h.lengthSquared() > 1e-4:
+                        fwd_h.normalize()
+                        into_corner = fwd_h.dot(-corner_n)
+                        if into_corner > 0.25:
+                            cross_z = fwd_h.x * corner_n.y - fwd_h.y * corner_n.x
+                            spin_sign = 1.0 if cross_z >= 0.0 else -1.0
+                            bot.body.applyTorque(Vec3(0.0, 0.0, spin_sign * bot.cfg.weight_kg * 3.4))
+                    normal_dv = max(0.0, pre_vn + max(0.0, post_vn))
+                    if normal_dv > 0.55:
+                        report.wall_hit_speeds[idx] = normal_dv
+                        if apply_damage and normal_dv > 1.55:
+                            bot.integrity = max(0.0, bot.integrity - (normal_dv - 1.45) * 3.0)
 
     def _check_goals(self, report: CollisionReport) -> None:
         bp = self.ball_np.getPos()
