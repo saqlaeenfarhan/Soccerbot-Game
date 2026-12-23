@@ -34,7 +34,7 @@ if not defined PY_CMD (
     exit /b 1
 )
 
-echo Using %PY_CMD% to create virtual environment (.venv)...
+echo Using %PY_CMD% to create virtual environment...
 %PY_CMD% -m venv .venv
 if errorlevel 1 (
     echo [ERROR] Failed to create .venv.
@@ -44,20 +44,23 @@ if errorlevel 1 (
 
 :check_deps
 ".venv\Scripts\python.exe" -c "import direct, panda3d, numpy, PIL" >nul 2>&1
+if errorlevel 1 goto :install_deps
+goto :launch
+
+:install_deps
+echo Installing required packages: panda3d, numpy, pillow...
+echo This only happens once and may take a minute.
+echo.
+".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 (
-    echo Installing required packages (panda3d, numpy, pillow)...
-    echo This only happens once and may take a minute.
     echo.
-    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
-    if errorlevel 1 (
-        echo.
-        echo [ERROR] Package installation failed.
-        echo Make sure you have internet access and Python 3.10 - 3.13 installed.
-        pause
-        exit /b 1
-    )
+    echo [ERROR] Package installation failed.
+    echo Make sure you have internet access and Python 3.10 - 3.13 installed.
+    pause
+    exit /b 1
 )
 
+:launch
 echo Launching Robo Soccer 3D Simulator...
 ".venv\Scripts\python.exe" run.py
 if errorlevel 1 (
