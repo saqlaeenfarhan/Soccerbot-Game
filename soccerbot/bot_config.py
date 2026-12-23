@@ -88,6 +88,7 @@ class BotConfig:
     bracket_depth_cm: float = 5.5         # Forward protrusion depth (cm); chassis_length + depth <= 25 cm
     bracket_height_cm: float = 4.6        # Adjustable height of wedge / bracket (2.5 .. 14.0 cm)
     bracket_clearance_cm: float = 0.8     # Adjustable ground clearance under bracket (0.3 .. 4.0 cm)
+    bracket_gap_cm: float = 9.6           # Adjustable ball-holding gap width (7.2 .. 16.0 cm)
     pocket_depth_cm: float = 3.8          # Inward recessed ball-hold pocket depth inside wedge/bumper (0 .. 6.0 cm)
     bracket_angle_deg: float = 95.0       # >= 90.0 deg (angle between bracket and bot)
     weight_kg: float = 2.5                # 1.2 .. 3.0 kg
@@ -151,6 +152,8 @@ class BotConfig:
             errors.append(f"Bracket/wedge height {self.bracket_height_cm:.1f} cm outside 2.5-14.0 cm.")
         if not (0.3 <= self.bracket_clearance_cm <= 4.0):
             errors.append(f"Bracket ground clearance {self.bracket_clearance_cm:.1f} cm outside 0.3-4.0 cm.")
+        if not (7.2 <= self.bracket_gap_cm <= 16.0):
+            errors.append(f"Bracket ball gap {self.bracket_gap_cm:.1f} cm outside 7.2-16.0 cm.")
         if not (0.0 <= self.pocket_depth_cm <= 6.0):
             errors.append(f"Inward ball pocket depth {self.pocket_depth_cm:.1f} cm outside 0.0-6.0 cm.")
         if not (4.5 <= self.wheel_diameter_cm <= 8.5):
@@ -218,6 +221,8 @@ class BotConfig:
         cfg.bracket_depth_cm = max(2.0, min(9.5, round(cfg.bracket_depth_cm, 1)))
         cfg.bracket_height_cm = max(2.5, min(14.0, round(cfg.bracket_height_cm, 1)))
         cfg.bracket_clearance_cm = max(0.3, min(4.0, round(cfg.bracket_clearance_cm, 1)))
+        max_gap = max(7.2, min(16.0, cfg.chassis_width_cm - 3.6))
+        cfg.bracket_gap_cm = max(7.2, min(max_gap, round(cfg.bracket_gap_cm, 1)))
         cfg.pocket_depth_cm = max(0.0, min(min(6.0, cfg.bracket_depth_cm + 2.5), round(cfg.pocket_depth_cm, 1)))
         cfg.bracket_angle_deg = max(
             BRACKET_MIN_ANGLE_DEG, min(BRACKET_MAX_ANGLE_DEG, round(cfg.bracket_angle_deg, 1))

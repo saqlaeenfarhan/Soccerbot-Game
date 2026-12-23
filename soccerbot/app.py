@@ -238,6 +238,7 @@ class RoboSoccerApp(ShowBase):
         ):
             return
         self.paused = True
+        self._shake_trauma = 0.0
         self.audio.silence_motors()
         self.ui.show_pause_overlay(CAMERA_MODES[self.camera_idx], self.cfg_a.gamepad_mode)
 
@@ -384,6 +385,7 @@ class RoboSoccerApp(ShowBase):
         if team == TEAM_B and self.ui.game_mode != "local_2p":
             return
         if self.referee.start_repair_timeout(team, self.physics):
+            self._shake_trauma = 0.0
             self.audio.silence_motors()
             self.ui.show_repair_overlay(self.referee)
 
@@ -517,6 +519,7 @@ class RoboSoccerApp(ShowBase):
             return task.cont
 
         if self.paused:
+            self._shake_trauma = 0.0
             self.audio.silence_motors()
             self._update_match_camera(dt)
             return task.cont
@@ -552,6 +555,7 @@ class RoboSoccerApp(ShowBase):
 
         # 2. Paused phases (Halftime / Repair / Finished)
         if ref.phase == MatchReferee.PHASE_HALFTIME:
+            self._shake_trauma = 0.0
             self.audio.silence_motors()
             ref.update(dt, phys, None)
             self.ui.show_halftime_overlay(ref)
@@ -561,6 +565,7 @@ class RoboSoccerApp(ShowBase):
             return task.cont
 
         if ref.phase == MatchReferee.PHASE_REPAIR:
+            self._shake_trauma = 0.0
             self.audio.silence_motors()
             ref.update(dt, phys, None)
             self.ui.show_repair_overlay(ref)
@@ -572,6 +577,7 @@ class RoboSoccerApp(ShowBase):
             return task.cont
 
         if ref.phase == MatchReferee.PHASE_FINISHED:
+            self._shake_trauma = 0.0
             self.audio.silence_motors()
             self.ui.show_summary(ref)
             self._update_match_camera(dt)
@@ -672,7 +678,6 @@ class RoboSoccerApp(ShowBase):
                     self._shake_trauma = min(1.0, self._shake_trauma + min(0.32, (ws - 1.4) * 0.14))
 
         self.fx.update(dt)
-        self._shake_trauma = max(0.0, self._shake_trauma - dt * 3.8)
         self._sync_visuals_from_physics()
         self._update_match_camera(dt)
         self._update_hud_and_audio_events()
@@ -855,10 +860,13 @@ class RoboSoccerApp(ShowBase):
             self.camera.setPos(cur + (des - cur) * blend)
             self.camera.lookAt(p + fwd * 0.45 + Vec3(0.0, 0.0, 0.05))
 
-        # Apply subtle damped camera shake on heavy metal-on-metal or wall rams
+        # Apply subtle damped camera shake on heavy metal-on-metal or wall rams (always decays!)
         if self._shake_trauma > 0.01:
             amp = 0.042 * (self._shake_trauma ** 2)
             ox = math.sin(self.sim_time * 58.0) * amp
             oy = math.cos(self.sim_time * 47.0) * amp
             oz = math.sin(self.sim_time * 66.0) * amp * 0.55
             self.camera.setPos(self.camera.getPos() + Vec3(ox, oy, oz))
+            self._shake_trauma = max(0.0, self._shake_trauma - dt * 3.8)
+        else:
+            self._shake_trauma = 0.0

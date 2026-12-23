@@ -607,6 +607,7 @@ class GameUI:
             "bracket_height_cm": ("front", "FRONT VIEW (Wedge / Bracket Height)"),
             "bracket_clearance_cm": ("front", "FRONT VIEW (Bracket Ground Clearance)"),
             "bracket_length_cm": ("front", "FRONT VIEW (Bracket Width / Span)"),
+            "bracket_gap_cm": ("top", "TOP VIEW (Bracket Ball Gap)"),
             "pocket_depth_cm": ("front", "FRONT VIEW (Inward Ball Pocket)"),
             "chassis_length_cm": ("side", "SIDE VIEW (Chassis Length)"),
             "chassis_height_cm": ("side", "SIDE VIEW (Chassis Height)"),
@@ -786,26 +787,27 @@ class GameUI:
             ("bracket_depth_cm", "Bracket Forward Depth", 2.0, 9.5, 0.2, "{:.1f} cm"),
             ("bracket_height_cm", "Wedge / Bracket Height", 2.5, 14.0, 0.3, "{:.1f} cm"),
             ("bracket_clearance_cm", "Bracket Ground Clearance", 0.3, 4.0, 0.1, "{:.1f} cm"),
+            ("bracket_gap_cm", "Bracket Ball Gap (7.2-16cm)", 7.2, 16.0, 0.2, "{:.1f} cm"),
             ("pocket_depth_cm", "Inward Ball Pocket Depth", 0.0, 6.0, 0.2, "{:.1f} cm"),
             ("bracket_angle_deg", "Bracket Angle Theta (>=90 deg)", 90.0, 150.0, 2.0, "{:.0f} deg"),
         ]
 
         nav_items: List[NavItem] = []
         self._suppress_slider_cb = True
-        y_start = 0.70
-        y_step = 0.124
+        y_start = 0.72
+        y_step = 0.114
         for idx, (field_name, label, vmin, vmax, step, fmt) in enumerate(dim_specs):
             ypos = y_start - idx * y_step
             val = getattr(self.garage_cfg, field_name)
-            title_lbl = _lbl(panel, label, (-0.78, 0, ypos + 0.022), scale=0.029, fg=COL_MUTED, align=TextNode.ALeft)
-            val_lbl = _lbl(panel, fmt.format(val), (0.76, 0, ypos + 0.022), scale=0.031, fg=COL_GOLD, align=TextNode.ARight)
+            title_lbl = _lbl(panel, label, (-0.78, 0, ypos + 0.020), scale=0.028, fg=COL_MUTED, align=TextNode.ALeft)
+            val_lbl = _lbl(panel, fmt.format(val), (0.76, 0, ypos + 0.020), scale=0.030, fg=COL_GOLD, align=TextNode.ARight)
             sl = DirectSlider(
                 parent=panel,
                 range=(vmin, vmax),
                 value=val,
                 pageSize=(vmax - vmin) * 0.1,
                 scale=0.58,
-                pos=(0.0, 0, ypos - 0.015),
+                pos=(0.0, 0, ypos - 0.014),
                 frameColor=(0.22, 0.27, 0.36, 1.0),
                 thumb_frameColor=t_col,
                 command=self._on_dims_slider,
@@ -825,11 +827,11 @@ class GameUI:
             )
         self._suppress_slider_cb = False
 
-        self._dims_widgets["box_lbl"] = _lbl(panel, "", (0.0, 0, -0.60), scale=0.032, fg=(0.3, 0.98, 0.5, 1.0))
-        self._dims_widgets["note_lbl"] = _lbl(panel, "", (0.0, 0, -0.70), scale=0.029, fg=COL_MUTED)
+        self._dims_widgets["box_lbl"] = _lbl(panel, "", (0.0, 0, -0.62), scale=0.031, fg=(0.3, 0.98, 0.5, 1.0))
+        self._dims_widgets["note_lbl"] = _lbl(panel, "", (0.0, 0, -0.71), scale=0.028, fg=COL_MUTED)
 
-        back_btn = _btn(panel, "< BACK TO GARAGE", (-0.34, 0, -0.84), self.close_dimensions_to_garage, scale=0.043, width=15.5, color=COL_BTN)
-        apply_btn = _btn(panel, "APPLY & RETURN", (0.35, 0, -0.84), self._apply_from_dims, scale=0.043, width=15.5, color=COL_BTN_ACCENT)
+        back_btn = _btn(panel, "< BACK TO GARAGE", (-0.34, 0, -0.85), self.close_dimensions_to_garage, scale=0.042, width=15.5, color=COL_BTN)
+        apply_btn = _btn(panel, "APPLY & RETURN", (0.35, 0, -0.85), self._apply_from_dims, scale=0.042, width=15.5, color=COL_BTN_ACCENT)
         nav_items.append(NavItem(back_btn, "button", COL_BTN, self.close_dimensions_to_garage))
         nav_items.append(NavItem(apply_btn, "button", COL_BTN_ACCENT, self._apply_from_dims))
 
@@ -875,6 +877,7 @@ class GameUI:
             "bracket_depth_cm": "{:.1f} cm",
             "bracket_height_cm": "{:.1f} cm",
             "bracket_clearance_cm": "{:.1f} cm",
+            "bracket_gap_cm": "{:.1f} cm",
             "pocket_depth_cm": "{:.1f} cm",
             "bracket_angle_deg": "{:.0f} deg",
         }
@@ -905,8 +908,8 @@ class GameUI:
             self._dims_widgets["box_lbl"]["text"] = f"VIOLATION: {errs[0]}"
             self._dims_widgets["box_lbl"]["text_fg"] = (1.0, 0.30, 0.25, 1.0)
         self._dims_widgets["note_lbl"]["text"] = (
-            f"Wedge H: {self.garage_cfg.bracket_height_cm:.1f}cm  |  Clearance: {self.garage_cfg.bracket_clearance_cm:.1f}cm  |  "
-            f"Pocket: {self.garage_cfg.pocket_depth_cm:.1f}cm"
+            f"Wedge H: {self.garage_cfg.bracket_height_cm:.1f}cm | Gap: {self.garage_cfg.bracket_gap_cm:.1f}cm | "
+            f"Clr: {self.garage_cfg.bracket_clearance_cm:.1f}cm | Angle: {self.garage_cfg.bracket_angle_deg:.0f} deg"
         )
         self.cb["preview_garage_bot"](self.garage_cfg)
 

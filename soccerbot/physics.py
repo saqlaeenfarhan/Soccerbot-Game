@@ -132,11 +132,12 @@ class BotPhysicsState:
             chassis_hull.addPoint(Point3(px, py, z1))
         self.body.addShape(chassis_hull)
 
-        # Front bracket physical colliders — reflect user ground clearance while staying >= +0.005m above floor plane
+        # Front bracket physical colliders — reflect ground clearance, ball gap, AND bracket angle Theta!
         front_x = L * 0.5
         b_len = cfg.bracket_length_cm * CM_TO_M
         prot = cfg.bracket_depth_cm * CM_TO_M
         bh = cfg.bracket_height_cm * CM_TO_M
+        gap_m = cfg.bracket_gap_cm * CM_TO_M
         pocket_d = cfg.pocket_depth_cm * CM_TO_M
         flare_deg = max(0.0, cfg.bracket_angle_deg - 90.0)
         flare_rad = math.radians(flare_deg)
@@ -145,13 +146,13 @@ class BotPhysicsState:
         bz = bracket_z_bot + bh * 0.5
 
         if cfg.bracket_shape == "wedge":
-            # Level Low Flat Wedge with carved inward ball-holding pocket (no nose-up jump over opponents!)
+            # Level Low Flat Wedge with editable gap, height, inward pocket, AND flared cheeks (Theta >= 90 deg)
             w_span = min(W, max(0.135, b_len))
             tip_x = front_x + prot
-            pocket_half_w = min(w_span * 0.34, 0.049)
-            cheek_w = max(0.022, w_span * 0.5 - pocket_half_w)
+            pocket_half_w = min(w_span * 0.42, max(0.036, gap_m * 0.5))
+            cheek_w = max(0.018, w_span * 0.5 - pocket_half_w)
+            cheek_flare = flare_deg * 0.60
             z_top = bracket_z_bot + bh
-            # Vertical low leading bumper lip (1.6 cm) prevents vaulting/jumping over opponents while staying sloped above
             z_lip = bracket_z_bot + min(0.018, bh * 0.45)
 
             if pocket_d <= 0.003:
@@ -173,27 +174,28 @@ class BotPhysicsState:
             else:
                 pocket_back_x = tip_x - pocket_d
                 cheek_back_x = min(front_x - 0.004, pocket_back_x - 0.008)
-                # Left (+Y) & Right (-Y) wedge cheeks flanking the recessed inward ball pocket
+                cheek_len = tip_x - cheek_back_x
+                hcw = cheek_w * 0.5
                 for sy in (-1.0, 1.0):
-                    y_in = sy * pocket_half_w
-                    y_out = sy * (pocket_half_w + cheek_w)
-                    ymin, ymax = min(y_in, y_out), max(y_in, y_out)
                     hull = BulletConvexHullShape()
                     hull.setMargin(0.002)
                     for pt in (
-                        Point3(cheek_back_x, ymin, bracket_z_bot),
-                        Point3(cheek_back_x, ymax, bracket_z_bot),
-                        Point3(cheek_back_x, ymin, z_top),
-                        Point3(cheek_back_x, ymax, z_top),
-                        Point3(tip_x, ymin, bracket_z_bot),
-                        Point3(tip_x, ymax, bracket_z_bot),
-                        Point3(tip_x, ymin, z_lip),
-                        Point3(tip_x, ymax, z_lip),
+                        Point3(0.0, -hcw, bracket_z_bot),
+                        Point3(0.0, hcw, bracket_z_bot),
+                        Point3(0.0, -hcw, z_top),
+                        Point3(0.0, hcw, z_top),
+                        Point3(cheek_len, -hcw, bracket_z_bot),
+                        Point3(cheek_len, hcw, bracket_z_bot),
+                        Point3(cheek_len, -hcw, z_lip),
+                        Point3(cheek_len, hcw, z_lip),
                     ):
                         hull.addPoint(pt)
-                    self.body.addShape(hull)
+                    ts = TransformState.makePosHpr(
+                        Point3(cheek_back_x, sy * (pocket_half_w + hcw), 0.0),
+                        Vec3(sy * cheek_flare, 0.0, 0.0),
+                    )
+                    self.body.addShape(hull, ts)
 
-                # Recessed vertical inner pocket backstop wall (cradles & pushes 7cm ball cleanly forward!)
                 back_h = max(0.024, bh * 0.88)
                 self.body.addShape(
                     BulletBoxShape(Vec3(0.008, pocket_half_w + 0.004, back_h * 0.5)),
@@ -201,7 +203,7 @@ class BotPhysicsState:
                 )
 
         elif cfg.bracket_shape == "u_cradle":
-            mouth_half = min(W * 0.44, max(0.050, b_len * 0.36))
+            mouth_half = min(W * 0.46, max(0.036, gap_m * 0.5))
             self.body.addShape(
                 BulletBoxShape(Vec3(0.008, mouth_half + 0.008, bh * 0.5)),
                 TransformState.makePos(Point3(front_x + 0.010, 0.0, bz)),
@@ -215,39 +217,42 @@ class BotPhysicsState:
 
         elif cfg.bracket_shape == "v_scoop":
             wing_len = max(0.055, min(prot * 1.45, b_len * 0.45))
-            eff_flare = max(18.0, flare_deg)
+            throat_half = min(W * 0.42, max(0.036, gap_m * 0.5))
+            eff_flare = flare_deg
             rad = math.radians(eff_flare)
             self.body.addShape(
-                BulletBoxShape(Vec3(0.009, 0.038, bh * 0.5)),
+                BulletBoxShape(Vec3(0.009, throat_half + 0.004, bh * 0.5)),
                 TransformState.makePos(Point3(front_x + 0.008, 0.0, bz)),
             )
             for sy in (-1.0, 1.0):
                 cx = front_x + 0.010 + math.cos(rad) * (wing_len * 0.5)
-                cy = sy * (0.036 + math.sin(rad) * (wing_len * 0.5))
+                cy = sy * (throat_half + math.sin(rad) * (wing_len * 0.5))
                 ts = TransformState.makePosHpr(Point3(cx, cy, bz), Vec3(sy * eff_flare, 0, 0))
                 self.body.addShape(BulletBoxShape(Vec3(wing_len * 0.5, 0.008, bh * 0.5)), ts)
 
         else:
-            # Heavy reinforced bumper (supports inward ball pocket too!)
+            # Heavy reinforced bumper supporting BOTH editable ball gap AND swept wing angle
             span = min(W + 0.01, max(0.14, b_len))
+            sweep_deg = flare_deg * 0.50
             if pocket_d > 0.005:
-                pocket_half_w = min(span * 0.34, 0.048)
-                side_w = max(0.022, span * 0.5 - pocket_half_w)
+                pocket_half_w = min(span * 0.42, max(0.036, gap_m * 0.5))
+                side_w = max(0.018, span * 0.5 - pocket_half_w)
                 for sy in (-1.0, 1.0):
                     cy = sy * (pocket_half_w + side_w * 0.5)
-                    self.body.addShape(
-                        BulletBoxShape(Vec3(prot * 0.5, side_w * 0.5, bh * 0.5)),
-                        TransformState.makePos(Point3(front_x + prot * 0.5, cy, bz)),
-                    )
+                    ts = TransformState.makePosHpr(Point3(front_x + prot * 0.5, cy, bz), Vec3(sy * sweep_deg, 0, 0))
+                    self.body.addShape(BulletBoxShape(Vec3(prot * 0.5, side_w * 0.5, bh * 0.5)), ts)
                 self.body.addShape(
                     BulletBoxShape(Vec3(0.008, pocket_half_w + 0.004, bh * 0.5)),
                     TransformState.makePos(Point3(front_x + prot - pocket_d, 0.0, bz)),
                 )
             else:
-                self.body.addShape(
-                    BulletBoxShape(Vec3(prot * 0.5, span * 0.5, bh * 0.5)),
-                    TransformState.makePos(Point3(front_x + prot * 0.5, 0.0, bz)),
-                )
+                half_s = span * 0.5
+                for sy in (-1.0, 1.0):
+                    ts = TransformState.makePosHpr(
+                        Point3(front_x + prot * 0.5, sy * (half_s * 0.5), bz),
+                        Vec3(-sy * sweep_deg * 0.65, 0, 0),
+                    )
+                    self.body.addShape(BulletBoxShape(Vec3(prot * 0.5, half_s * 0.5, bh * 0.5)), ts)
 
         self.body.setMass(cfg.weight_kg)
         self.body.setFriction(self.perf["wall_friction"])
@@ -842,13 +847,13 @@ class RoboSoccerPhysics:
                     into_wall = fwd_h.dot(-wall_n)
                     along_wall = fwd_h.dot(tang)
                     if 0.08 < into_wall < 0.90 and abs(along_wall) > 0.12:
-                        # Rotate nose away from wall toward tangential glide direction & preserve smooth metal-on-wood slide
+                        # Rotate nose cleanly away from wall toward tangential glide direction (metal glancing off wood)
                         desired_tang = tang if along_wall >= 0 else -tang
                         cross_z = fwd_h.x * desired_tang.y - fwd_h.y * desired_tang.x
-                        deflect_torque = cross_z * bot.cfg.weight_kg * (2.4 + 1.4 * abs(pre_vt))
+                        deflect_torque = cross_z * bot.cfg.weight_kg * (5.2 + 2.5 * abs(pre_vt))
                         bot.body.applyTorque(Vec3(0.0, 0.0, deflect_torque))
                         # Project forward drive along wooden boundary minus material sliding friction
-                        glide_boost = (1.0 - mu_wall * 3.0) * bot.cfg.weight_kg * 5.2
+                        glide_boost = (1.0 - mu_wall * 2.5) * bot.cfg.weight_kg * 5.6 * (along_wall * along_wall)
                         bot.body.applyCentralForce(desired_tang * glide_boost)
 
                 # Record sliding speed for continuous wood-scrape sound

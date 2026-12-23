@@ -857,6 +857,7 @@ def _attach_bracket_visual(
     b_len = cfg.bracket_length_cm * CM_TO_M
     prot = cfg.bracket_depth_cm * CM_TO_M
     bh = cfg.bracket_height_cm * CM_TO_M
+    gap_m = cfg.bracket_gap_cm * CM_TO_M
     pocket_d = cfg.pocket_depth_cm * CM_TO_M
     flare_deg = max(0.0, cfg.bracket_angle_deg - 90.0)
     flare_rad = math.radians(flare_deg)
@@ -864,14 +865,15 @@ def _attach_bracket_visual(
     bz = z_floor + bh * 0.5
 
     if cfg.bracket_shape == "wedge":
-        # Low Flat Wedge with adjustable height, editable ground clearance, and clean inward ball pocket
+        # Low Flat Wedge with adjustable height, clearance, ball gap, inward pocket, AND flared cheeks (Theta >= 90 deg)
         w_span = min(W, max(0.135, b_len))
         tip_x = front_x + prot
-        pocket_half_w = min(w_span * 0.34, 0.049)  # ~9.8 cm pocket mouth fits 7 cm ball neatly
-        cheek_w = max(0.022, (w_span * 0.5) - pocket_half_w)
+        pocket_half_w = min(w_span * 0.42, max(0.036, gap_m * 0.5))
+        cheek_w = max(0.018, (w_span * 0.5) - pocket_half_w)
+        cheek_flare = flare_deg * 0.60  # Smoothly splays left/right cheeks outward from 0 deg (90°) up to 36 deg (150°)
 
         if pocket_d <= 0.003:
-            # Solid flush flat wedge (user dialed pocket depth to 0)
+            # Solid flush flat wedge with swept side angle controlled by Theta
             make_trapezoid_prism(
                 root,
                 "wedge_solid",
@@ -885,34 +887,49 @@ def _attach_bracket_visual(
             )
             make_box(root, "wedge_lip", (0.009, w_span + 0.003, 0.005), pos=(tip_x - 0.002, 0, z_floor + 0.0025), color=metal_col)
         else:
-            # Left & Right sloped wedge cheeks cleanly flanking the recessed inward ball-holding pocket (no side boxes!)
+            # Left & Right sloped wedge cheeks pivoting outward by cheek_flare around their rear inner corner!
             pocket_back_x = tip_x - pocket_d
             cheek_back_x = min(front_x - 0.004, pocket_back_x - 0.008)
+            cheek_len = tip_x - cheek_back_x
             front_lip_z = z_floor + min(0.015, bh * 0.35)
             for sy in (-1.0, 1.0):
-                cy = sy * (pocket_half_w + cheek_w * 0.5)
-                cheek = make_trapezoid_prism(
-                    root,
+                # Pivot node sits at rear of cheek so rotating H flares the front tip outward cleanly
+                piv = root.attachNewNode(f"wedge_cheek_piv_{sy}")
+                piv.setPos(cheek_back_x, sy * (pocket_half_w + cheek_w * 0.5), 0.0)
+                piv.setH(sy * cheek_flare)
+                make_trapezoid_prism(
+                    piv,
                     f"wedge_cheek_{sy}",
-                    x_back=cheek_back_x,
-                    x_front=tip_x,
+                    x_back=0.0,
+                    x_front=cheek_len,
                     width=cheek_w,
                     z_bot=z_floor,
                     z_back_top=z_floor + bh,
                     z_front_top=front_lip_z,
                     color=body_col,
                 )
-                cheek.setY(cy)
-                # Brushed steel scraper lip along each cheek leading edge
                 make_box(
-                    root,
+                    piv,
                     f"wedge_lip_{sy}",
                     (0.009, cheek_w + 0.002, 0.005),
-                    pos=(tip_x - 0.002, cy, z_floor + 0.0025),
+                    pos=(cheek_len - 0.002, 0.0, z_floor + 0.0025),
                     color=metal_col,
                 )
+                # Compact outer side gusset attached directly to cheek pivot so it stays flush at any angle
+                gus = make_trapezoid_prism(
+                    piv,
+                    f"wedge_gusset_{sy}",
+                    x_back=0.0,
+                    x_front=max(0.015, cheek_len - 0.004),
+                    width=0.006,
+                    z_bot=z_floor,
+                    z_back_top=z_floor + bh,
+                    z_front_top=z_floor + min(0.016, bh * 0.38),
+                    color=dark_col,
+                )
+                gus.setY(sy * (cheek_w * 0.5))
 
-            # Sleek recessed inward pocket backstop plate tucked cleanly between the two painted cheeks
+            # Sleek recessed inward pocket backstop plate matching customizable ball gap
             backstop_h = max(0.022, bh * 0.80)
             make_box(
                 root,
@@ -922,24 +939,9 @@ def _attach_bracket_visual(
                 color=dark_col,
             )
 
-        # Compact outer side gussets matching adjustable wedge height
-        for sy in (-1.0, 1.0):
-            gus = make_trapezoid_prism(
-                root,
-                f"wedge_gusset_{sy}",
-                x_back=front_x - 0.008,
-                x_front=tip_x - 0.004,
-                width=0.006,
-                z_bot=z_floor,
-                z_back_top=z_floor + bh,
-                z_front_top=z_floor + min(0.016, bh * 0.38),
-                color=dark_col,
-            )
-            gus.setY(sy * (w_span * 0.5))
-
     elif cfg.bracket_shape == "u_cradle":
-        # Authentic bolted U/C ball-cradle fork (two braced forward prongs + recessed pocket for 7cm ball)
-        mouth_half = min(W * 0.44, max(0.050, b_len * 0.36))
+        # Authentic bolted U/C ball-cradle fork with editable ball gap AND full angle flare (Theta >= 90 deg)
+        mouth_half = min(W * 0.46, max(0.036, gap_m * 0.5))
         for sy in (-1.0, 1.0):
             make_box(
                 root,
@@ -981,14 +983,15 @@ def _attach_bracket_visual(
             )
 
     elif cfg.bracket_shape == "v_scoop":
-        # Wide flared aluminum V-scoop wings with triangular gussets
+        # Wide flared aluminum V-scoop wings responding smoothly to BOTH bracket_gap_cm AND full Theta (90-150 deg)
         wing_len = max(0.055, min(prot * 1.45, b_len * 0.45))
-        eff_flare = max(18.0, flare_deg)
+        throat_half = min(W * 0.42, max(0.036, gap_m * 0.5))
+        eff_flare = flare_deg  # Direct 1:1 response across entire 90..150 deg range!
         rad = math.radians(eff_flare)
-        make_box(root, "v_center", (0.012, 0.072, bh), pos=(front_x + 0.008, 0, bz), color=metal_col)
+        make_box(root, "v_center", (0.012, throat_half * 2.0 + 0.008, bh), pos=(front_x + 0.008, 0, bz), color=metal_col)
         for sy in (-1.0, 1.0):
             cx = front_x + 0.010 + math.cos(rad) * (wing_len * 0.5)
-            cy = sy * (0.036 + math.sin(rad) * (wing_len * 0.5))
+            cy = sy * (throat_half + math.sin(rad) * (wing_len * 0.5))
             make_box(
                 root,
                 f"v_wing_{sy}",
@@ -1007,15 +1010,16 @@ def _attach_bracket_visual(
             )
 
     else:
-        # Heavy Twin-Rail Reinforced Aluminum Bumper (also supports inward pocket cutout!)
+        # Heavy Reinforced Aluminum Bumper supporting BOTH editable ball gap AND swept wing angle (Theta >= 90 deg)
         span = min(W + 0.01, max(0.14, b_len))
+        sweep_deg = flare_deg * 0.50
         if pocket_d > 0.005:
-            pocket_half_w = min(span * 0.34, 0.048)
-            side_w = max(0.022, span * 0.5 - pocket_half_w)
+            pocket_half_w = min(span * 0.42, max(0.036, gap_m * 0.5))
+            side_w = max(0.018, span * 0.5 - pocket_half_w)
             for sy in (-1.0, 1.0):
                 cy = sy * (pocket_half_w + side_w * 0.5)
-                make_box(root, f"bumper_wing_{sy}", (prot, side_w, bh), pos=(front_x + prot * 0.5, cy, bz), color=body_col)
-                make_box(root, f"bumper_face_{sy}", (0.008, side_w, bh), pos=(front_x + prot + 0.002, cy, bz), color=metal_col)
+                make_box(root, f"bumper_wing_{sy}", (prot, side_w, bh), pos=(front_x + prot * 0.5, cy, bz), hpr=(sy * sweep_deg, 0, 0), color=body_col)
+                make_box(root, f"bumper_face_{sy}", (0.008, side_w, bh), pos=(front_x + prot + 0.002, cy, bz), hpr=(sy * sweep_deg, 0, 0), color=metal_col)
             make_box(
                 root,
                 "bumper_pocket_back",
@@ -1024,6 +1028,7 @@ def _attach_bracket_visual(
                 color=metal_col,
             )
         else:
+            half_s = span * 0.5
             for sy in (-1.0, 1.0):
                 make_cylinder(
                     root,
@@ -1035,6 +1040,11 @@ def _attach_bracket_visual(
                     pos=(front_x + prot * 0.42, sy * (span * 0.30), bz),
                     color=dark_col,
                 )
-            make_box(root, "bumper_lower", (0.014, span, 0.016), pos=(front_x + prot, 0, z_floor + 0.010), color=metal_col)
-            make_box(root, "bumper_upper", (0.014, span * 0.94, 0.014), pos=(front_x + prot, 0, z_floor + bh - 0.008), color=metal_col)
-            make_box(root, "bumper_plate", (0.008, span * 0.96, bh), pos=(front_x + prot + 0.006, 0, bz), color=body_col)
+                make_box(
+                    root,
+                    f"bumper_plate_{sy}",
+                    (0.014, half_s, bh),
+                    pos=(front_x + prot, sy * (half_s * 0.5), bz),
+                    hpr=(-sy * sweep_deg * 0.65, 0, 0),
+                    color=body_col,
+                )
