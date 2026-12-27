@@ -176,7 +176,8 @@ class MatchReferee:
             self.set_callout(f"{self.teams[team].name}: MAX 3-MIN REPAIR TIME EXHAUSTED!", (1.0, 0.3, 0.2, 1.0), 2.4)
             return False
         bot = physics.bots[team]
-        if bot.integrity_pct() >= 99.5 and bot.battery_pct >= 99.0:
+        needs_local = bot.left_drive_hp < 0.98 or bot.right_drive_hp < 0.98 or bot.bracket_bend_cm > 0.05
+        if bot.integrity_pct() >= 99.5 and bot.battery_pct >= 99.0 and not needs_local:
             self.set_callout(f"{self.teams[team].name}: ALREADY AT 100% — NO REPAIR NEEDED", (0.75, 0.85, 1.0, 1.0), 2.0)
             return False
         self.phase = self.PHASE_REPAIR
@@ -281,8 +282,13 @@ class MatchReferee:
             self.repair_sim_elapsed += sim_dt
             self.teams[team].repair_sec_used += sim_dt
 
-            # Restore structural integrity (~1.6% per sim sec) and swap/charge battery (~2.2% per sim sec)
+            # Restore structural integrity (~1.6% per sim sec), localized subsystems, thermals, & battery
             bot.integrity = min(bot.max_integrity, bot.integrity + bot.max_integrity * 0.016 * sim_dt)
+            bot.left_drive_hp = min(1.0, bot.left_drive_hp + 0.025 * sim_dt)
+            bot.right_drive_hp = min(1.0, bot.right_drive_hp + 0.025 * sim_dt)
+            bot.bracket_bend_cm = max(0.0, bot.bracket_bend_cm - 0.03 * sim_dt)
+            bot.motor_temp_c = max(28.0, bot.motor_temp_c - 1.5 * sim_dt)
+            bot.thermal_cutoff = False
             bot.battery_pct = min(100.0, bot.battery_pct + 2.2 * sim_dt)
             bot.live_voltage = bot.cfg.voltage_v
 

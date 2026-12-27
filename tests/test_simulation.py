@@ -594,6 +594,245 @@ class TestRoboSoccerRulesAndPhysics(unittest.TestCase):
         self.assertGreater(r2, b2)
         col_phys.cleanup()
 
+    def test_wedge_lifting_and_clearance_duel(self) -> None:
+        """Lower front wedge scoops under a higher bot, cutting its traction without jumping over it."""
+        root = NodePath("wedge_duel_test")
+        low_wedge = BotConfig(
+            name="LowWedge",
+            bracket_shape="wedge",
+            bracket_clearance_cm=0.4,
+            weight_kg=2.2,
+            voltage_v=20.0,
+        )
+        high_bumper = BotConfig(
+            name="HighBumper",
+            bracket_shape="bumper",
+            bracket_clearance_cm=2.2,
+            weight_kg=2.8,
+            voltage_v=20.0,
+        )
+        phys = RoboSoccerPhysics(root, low_wedge, high_bumper)
+        phys.ball_np.setPos(0.0, 0.75, 0.04)
+        phys.bots[TEAM_A].reset_pose(Point3(-0.35, 0.0, 0.035), 0.0)
+        phys.bots[TEAM_B].reset_pose(Point3(0.35, 0.0, 0.035), 180.0)
+
+        max_lift_b = 0.0
+        min_traction_b = 1.0
+        max_z = 0.0
+        saw_lift_event = False
+        for _ in range(120):
+            rep = phys.step(1.0 / 60.0, ((1.0, 1.0), (1.0, 1.0)), drain_battery=False, apply_damage=False)
+            max_lift_b = max(max_lift_b, phys.bots[TEAM_B].lift_fraction)
+            min_traction_b = min(min_traction_b, phys.bots[TEAM_B].traction_scale)
+            max_z = max(max_z, phys.bots[TEAM_A].np.getZ(), phys.bots[TEAM_B].np.getZ())
+            if rep.wedge_lift_victim == TEAM_B:
+                saw_lift_event = True
+
+        self.assertTrue(saw_lift_event, "Low wedge must register a wedge-lift event against higher bumper")
+        self.assertGreater(max_lift_b, 0.35, f"Higher bumper should be lifted (max_lift_b={max_lift_b:.2f})")
+        self.assertLess(min_traction_b, 0.70, f"Lifted bot should lose traction (min_traction_b={min_traction_b:.2f})")
+        self.assertGreater(
+            phys.bots[TEAM_B].np.getX(),
+            0.22,
+            f"Lighter low wedge should push heavier lifted bumper back (x={phys.bots[TEAM_B].np.getX():.3f})",
+        )
+        self.assertLess(max_z, 0.075, f"Wedge duel must tilt/scoop without jumping over (max_z={max_z:.3f})")
+
+        # Floor-seam scrape tradeoff: ultra-low 0.3 cm wedge scrapes at x=0 seam, 1.0 cm glides cleanly
+        phys.bots[TEAM_A].rebuild(BotConfig(bracket_shape="wedge", bracket_clearance_cm=0.3, voltage_v=22.0))
+        phys.bots[TEAM_B].reset_pose(Point3(0.9, 0.72, 0.035), 180.0)
+        phys.bots[TEAM_A].reset_pose(Point3(-0.55, 0.0, 0.035), 0.0)
+        scraped_low = False
+        for _ in range(70):
+            phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+            if phys.bots[TEAM_A].floor_scrape_active:
+                scraped_low = True
+        self.assertTrue(scraped_low, "Ultra-low 0.3 cm clearance should catch/scrape at floor seams at speed")
+
+        phys.bots[TEAM_A].rebuild(BotConfig(bracket_shape="wedge", bracket_clearance_cm=1.0, voltage_v=22.0))
+        phys.bots[TEAM_A].reset_pose(Point3(-0.55, 0.0, 0.035), 0.0)
+        scraped_norm = False
+        for _ in range(70):
+            phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+            if phys.bots[TEAM_A].floor_scrape_active:
+                scraped_norm = True
+        self.assertFalse(scraped_norm, "Normal 1.0 cm clearance should glide cleanly over floor seams")
+        phys.cleanup()
+
+    def test_motor_stall_thermals_and_esc_spool(self) -> None:
+        """Stalled pushing heats motors, sags voltage, drains battery faster, and cools on rest/service."""
+        root = NodePath("thermal_test")
+        phys = RoboSoccerPhysics(
+            root,
+            BotConfig(voltage_v=24.0, weight_kg=2.5, bracket_shape="bumper"),
+            BotConfig(voltage_v=24.0, weight_kg=2.5, bracket_shape="bumper"),
+        )
+        phys.ball_np.setPos(0.0, 0.75, 0.04)
+
+        # 1. ESC spool: 1 frame of full throttle does not teleport eff_cmd to 1.0 instantaneously
+        phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+        self.assertGreater(phys.bots[TEAM_A].eff_cmd_l, 0.1)
+        self.assertLess(phys.bots[TEAM_A].eff_cmd_l, 0.9)
+
+        # 2. Nose-to-nose stall lock for 4.5s heats motors & deepens voltage sag vs normal driving
+        phys.bots[TEAM_A].reset_pose(Point3(-0.14, 0.0, 0.035), 0.0)
+        phys.bots[TEAM_B].reset_pose(Point3(0.14, 0.0, 0.035), 180.0)
+        min_v_stall = 99.0
+        for _ in range(270):
+            phys.step(1.0 / 60.0, ((1.0, 1.0), (1.0, 1.0)), drain_battery=True, apply_damage=False)
+            min_v_stall = min(min_v_stall, phys.bots[TEAM_A].live_voltage)
+        hot_temp = phys.bots[TEAM_A].motor_temp_c
+        self.assertGreater(phys.bots[TEAM_A].stall_factor, 0.45, "Locked pushing must raise stall_factor")
+        self.assertGreater(hot_temp, 65.0, f"Prolonged stall must heat motors (temp={hot_temp:.1f}C)")
+        self.assertLess(min_v_stall, 21.5, f"Stall current must cause LiPo voltage sag (min_v={min_v_stall:.2f}V)")
+
+        # 3. Coasting cools motors down, and full_service resets temp to ambient
+        for _ in range(120):
+            phys.step(1.0 / 60.0, ((0.0, 0.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+        self.assertLess(phys.bots[TEAM_A].motor_temp_c, hot_temp - 5.0, "Coasting must cool hot motors")
+        phys.bots[TEAM_A].full_service()
+        self.assertAlmostEqual(phys.bots[TEAM_A].motor_temp_c, 28.0, places=1)
+        phys.cleanup()
+
+    def test_weight_transfer_cog_roll_and_tire_slip(self) -> None:
+        """Hard accel/brake shifts effective clearance, tall builds roll more than wide ones, and hard turns trigger slip."""
+        root = NodePath("wt_cog_test")
+        tall_cfg = BotConfig(
+            chassis_height_cm=19.0,
+            chassis_width_cm=14.5,
+            chassis_length_cm=17.0,
+            voltage_v=24.0,
+            tire_grip=0.65,
+            bracket_clearance_cm=1.0,
+        )
+        wide_cfg = BotConfig(
+            chassis_height_cm=7.5,
+            chassis_width_cm=24.0,
+            chassis_length_cm=18.5,
+            voltage_v=24.0,
+            tire_grip=0.65,
+            bracket_clearance_cm=1.0,
+        )
+        phys = RoboSoccerPhysics(root, tall_cfg, wide_cfg)
+        phys.ball_np.setPos(0.0, 0.75, 0.04)
+        phys.bots[TEAM_A].reset_pose(Point3(-0.85, -0.30, 0.035), 0.0)
+        phys.bots[TEAM_B].reset_pose(Point3(-0.85, 0.30, 0.035), 0.0)
+
+        # 1. Hard acceleration raises effective clearance (rear squat), hard reverse braking lowers it (nose dive)
+        for _ in range(18):
+            phys.step(1.0 / 60.0, ((1.0, 1.0), (1.0, 1.0)), drain_battery=False, apply_damage=False)
+        accel_clear = phys.bots[TEAM_A].effective_clearance_cm()
+        for _ in range(18):
+            phys.step(1.0 / 60.0, ((-1.0, -1.0), (-1.0, -1.0)), drain_battery=False, apply_damage=False)
+        brake_clear = phys.bots[TEAM_A].effective_clearance_cm()
+        self.assertGreater(
+            accel_clear,
+            brake_clear + 0.05,
+            f"Hard accel should squat rear (+clearance) vs hard brake nose dive (accel={accel_clear:.2f}, brake={brake_clear:.2f})",
+        )
+
+        # 2. High-speed sharp turn: tall narrow bot leans more than wide low bot & breaks into tire slip
+        phys.bots[TEAM_A].reset_pose(Point3(-0.85, -0.35, 0.035), 0.0)
+        phys.bots[TEAM_B].reset_pose(Point3(-0.85, 0.35, 0.035), 0.0)
+        for _ in range(30):
+            phys.step(1.0 / 60.0, ((1.0, 1.0), (1.0, 1.0)), drain_battery=False, apply_damage=False)
+        max_tilt_tall = 0.0
+        max_tilt_wide = 0.0
+        saw_slip = False
+        for _ in range(35):
+            phys.step(1.0 / 60.0, ((-0.4, 1.0), (-0.4, 1.0)), drain_battery=False, apply_damage=False)
+            max_tilt_tall = max(max_tilt_tall, 1.0 - phys.bots[TEAM_A].up_vec().z)
+            max_tilt_wide = max(max_tilt_wide, 1.0 - phys.bots[TEAM_B].up_vec().z)
+            if phys.bots[TEAM_A].tire_slip_active or phys.bots[TEAM_B].tire_slip_active:
+                saw_slip = True
+        self.assertGreater(
+            max_tilt_tall,
+            max_tilt_wide,
+            f"Tall narrow bot should lean more in hard turns than wide low bot (tall={max_tilt_tall:.5f}, wide={max_tilt_wide:.5f})",
+        )
+        self.assertTrue(saw_slip, "Hard high-speed turn on 0.65 grip tires should enter kinetic slip regime")
+        phys.cleanup()
+
+    def test_pinch_shots_wedge_loft_and_soft_goal_net(self) -> None:
+        """Verify bot-wall pinch shots, wedge ball loft/backspin, and soft goal-net energy absorption."""
+        root = NodePath("ball_phys_test")
+        phys = RoboSoccerPhysics(
+            root,
+            BotConfig(bracket_shape="wedge", voltage_v=24.0, weight_kg=2.5),
+            BotConfig(bracket_shape="bumper", voltage_v=20.0, weight_kg=2.5),
+        )
+
+        # 1. Fast wedge strike chips the ball slightly airborne (loft) without launching out of bounds
+        phys.bots[TEAM_B].reset_pose(Point3(0.9, 0.72, 0.035), 180.0)
+        phys.bots[TEAM_A].reset_pose(Point3(-0.75, 0.0, 0.035), 0.0)
+        phys.ball_np.setPos(0.0, 0.0, 0.038)
+        phys.ball_body.setLinearVelocity(Vec3(0, 0, 0))
+        max_ball_z = 0.0
+        for _ in range(70):
+            phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+            max_ball_z = max(max_ball_z, phys.ball_np.getZ())
+        self.assertGreater(max_ball_z, 0.045, f"Fast wedge strike should subtly loft the ball (max_z={max_ball_z:.4f})")
+        self.assertLess(max_ball_z, 0.25, f"Ball loft must stay controlled & low (max_z={max_ball_z:.4f})")
+
+        # 2. Bot-Wall pinch shot: squeezing ball into North (+Y) wall at an oblique angle pops it rapidly along +X
+        phys.bots[TEAM_A].reset_pose(Point3(-0.35, 0.56, 0.035), 35.0)
+        phys.ball_np.setPos(-0.02, 0.87, 0.038)
+        phys.ball_body.setLinearVelocity(Vec3(0, 0, 0))
+        max_pinch = 0.0
+        for _ in range(55):
+            rep = phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+            max_pinch = max(max_pinch, rep.pinch_shot_speed)
+        self.assertGreater(max_pinch, 1.5, f"Oblique bot-wall squeeze should trigger a pinch shot (max_pinch={max_pinch:.2f})")
+
+        # 3. Soft goal-net absorption: fast ball fired into East (+X) goal settles inside instead of bouncing back out
+        phys.bots[TEAM_A].reset_pose(Point3(-0.8, 0.5, 0.035), 0.0)
+        phys.ball_np.setPos(ARENA_HALF_L + 0.04, 0.0, 0.04)
+        phys.ball_body.setLinearVelocity(Vec3(3.2, 0.0, 0.0))
+        for _ in range(45):
+            phys.step(1.0 / 60.0, ((0.0, 0.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+        self.assertGreater(
+            phys.ball_np.getX(),
+            ARENA_HALF_L + 0.02,
+            f"Soft goal net must absorb fast shot instead of bouncing it back out (x={phys.ball_np.getX():.3f})",
+        )
+        self.assertLess(phys.ball_body.getLinearVelocity().length(), 0.45, "Ball should settle gently in goal net")
+        phys.cleanup()
+
+    def test_localized_drivetrain_bracket_damage_and_repair(self) -> None:
+        """Side hits weaken that side's drivetrain (pulling steering), front hits bend bracket, repair restores all."""
+        root = NodePath("local_dmg_test")
+        phys = RoboSoccerPhysics(root, BotConfig(bracket_shape="wedge", bracket_clearance_cm=0.6), BotConfig())
+        bot = phys.bots[TEAM_A]
+        bot.reset_pose(Point3(0.0, 0.0, 0.035), 0.0)  # Facing +X, so +Y is left, -Y is right
+
+        # 1. Left-flank hit weakens left_drive_hp -> driving straight forward pulls left (+Y / CCW yaw)
+        base_clear = bot.effective_clearance_cm()
+        bot.apply_localized_damage(Point3(0.0, 0.09, 0.04), dmg_amount=22.0, impact_speed=2.4)
+        self.assertLess(bot.left_drive_hp, 0.85)
+        self.assertAlmostEqual(bot.right_drive_hp, 1.0, places=3)
+        self.assertGreater(bot.shock_glitch_timer, 0.05, "Extreme shock >2.05 m/s should trigger brief ESC stutter")
+
+        # Drive straight forward after glitch clears -> weaker left drive causes CCW (+Y) pull
+        phys.bots[TEAM_B].reset_pose(Point3(0.9, -0.7, 0.035), 180.0)
+        phys.ball_np.setPos(0.0, -0.7, 0.04)
+        for _ in range(45):
+            phys.step(1.0 / 60.0, ((1.0, 1.0), (0.0, 0.0)), drain_battery=False, apply_damage=False)
+        self.assertGreater(bot.np.getY(), 0.02, f"Damaged left drivetrain should pull left (+Y), got y={bot.np.getY():.3f}")
+
+        # 2. Heavy front nose hit bends bracket & raises effective ground clearance
+        bot.reset_pose(Point3(0.0, 0.0, 0.035), 0.0)
+        bot.apply_localized_damage(Point3(0.11, 0.0, 0.04), dmg_amount=25.0, impact_speed=1.8)
+        self.assertGreater(bot.bracket_bend_cm, 0.20)
+        self.assertGreater(bot.effective_clearance_cm(), base_clear + 0.20)
+
+        # 3. Full service / repair restores localized drivetrain, bracket bend, & thermals
+        bot.full_service()
+        self.assertAlmostEqual(bot.left_drive_hp, 1.0, places=3)
+        self.assertAlmostEqual(bot.right_drive_hp, 1.0, places=3)
+        self.assertAlmostEqual(bot.bracket_bend_cm, 0.0, places=3)
+        self.assertAlmostEqual(bot.shock_glitch_timer, 0.0, places=3)
+        phys.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

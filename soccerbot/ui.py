@@ -1198,8 +1198,18 @@ class GameUI:
             ibar["barColor"] = (0.95, 0.25, 0.20, 1.0) if ipct < 30 else (
                 (0.95, 0.75, 0.18, 1.0) if ipct < 60 else (0.30, 0.72, 1.0, 1.0)
             )
+            warn_tags = []
+            if bot.motor_temp_c >= 80.0:
+                warn_tags.append("HOT!")
+            if bot.left_drive_hp < bot.right_drive_hp - 0.12:
+                warn_tags.append("PULL-L")
+            elif bot.right_drive_hp < bot.left_drive_hp - 0.12:
+                warn_tags.append("PULL-R")
+            elif bot.bracket_bend_cm > 0.25:
+                warn_tags.append("BENT")
+            warn_str = f"  |  {' '.join(warn_tags)}" if warn_tags else ""
             self._hud[f"meta_{idx}"]["text"] = (
-                f"Spd: {bot.speed_mps():.2f} m/s  |  Free Reset: {st.free_resets_left}  |  Fouls: {st.fouls}"
+                f"Spd: {bot.speed_mps():.2f} m/s  |  Reset: {st.free_resets_left}  |  Fouls: {st.fouls}{warn_str}"
             )
 
         if use_pad_prompts:

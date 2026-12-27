@@ -51,9 +51,12 @@ class CollisionReport:
     bot_impact_both_metal: bool = True
     ball_hit_speed: float = 0.0
     ball_wall_hit_speed: float = 0.0
+    pinch_shot_speed: float = 0.0
     wall_hit_speeds: List[float] = field(default_factory=lambda: [0.0, 0.0])
     wall_slide_speeds: List[float] = field(default_factory=lambda: [0.0, 0.0])
     bot_drift_intensity: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    bot_overheat: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    wedge_lift_victim: Optional[int] = None    # TEAM_A or TEAM_B if scooped/lifted by lower wedge
     rear_foul_offender: Optional[int] = None   # TEAM_A or TEAM_B if rear-hit occurred
     rear_foul_reckless_dq: bool = False        # True if rear hit permanently broke victim
     bots_in_contact: bool = False
@@ -80,9 +83,24 @@ class BotPhysicsState:
         self.wheel_spin_r: float = 0.0
         self.last_cmd_l: float = 0.0
         self.last_cmd_r: float = 0.0
+        self.eff_cmd_l: float = 0.0            # ESC-ramped motor drive output (-1..1)
+        self.eff_cmd_r: float = 0.0
+        self.stall_factor: float = 0.0         # 0..1: pushing-lock motor stall intensity
+        self.motor_temp_c: float = 28.0        # Live motor/ESC temperature in Celsius
+        self.thermal_cutoff: bool = False      # Brief ESC thermal protection latch (>= 105 C)
         self.damage_wobble_phase: float = 0.0
         self.wall_contact_active: bool = False
         self.drift_intensity: float = 0.0
+        self.lift_fraction: float = 0.0        # 0..1: wheels lifted by opponent's lower wedge
+        self.traction_scale: float = 1.0       # 0.25..1.0: effective wheel traction
+        self.floor_scrape_active: bool = False
+        self.prev_v_fwd: float = 0.0           # For longitudinal weight-transfer acceleration
+        self.accel_fwd: float = 0.0            # Smoothed forward accel (m/s^2)
+        self.tire_slip_active: bool = False    # True when lateral tire slip exceeds peak grip
+        self.left_drive_hp: float = 1.0        # 0.35..1.0 localized left drivetrain health
+        self.right_drive_hp: float = 1.0       # 0.35..1.0 localized right drivetrain health
+        self.bracket_bend_cm: float = 0.0      # 0.0..0.9 cm front bracket knock/bend until repaired
+        self.shock_glitch_timer: float = 0.0   # Brief receiver/ESC micro-stutter on extreme hits
 
         self.body = BulletRigidBodyNode(f"bot_body_{team}")
         self.np: NodePath = parent.attachNewNode(self.body)
@@ -276,6 +294,12 @@ class BotPhysicsState:
         self.integrity = self.max_integrity
         self.battery_pct = 100.0
         self.live_voltage = self.cfg.voltage_v
+        self.left_drive_hp = 1.0
+        self.right_drive_hp = 1.0
+        self.bracket_bend_cm = 0.0
+        self.shock_glitch_timer = 0.0
+        self.motor_temp_c = 28.0
+        self.thermal_cutoff = False
 
         self.body = BulletRigidBodyNode(f"bot_body_{self.team}")
         self.np = self.parent.attachNewNode(self.body)
@@ -290,12 +314,84 @@ class BotPhysicsState:
         self.body.setLinearVelocity(Vec3(0, 0, 0))
         self.body.setAngularVelocity(Vec3(0, 0, 0))
         self.body.clearForces()
+        self.lift_fraction = 0.0
+        self.traction_scale = 1.0
+        self.floor_scrape_active = False
+        self.eff_cmd_l = 0.0
+        self.eff_cmd_r = 0.0
+        self.stall_factor = 0.0
+        self.thermal_cutoff = False
+        self.prev_v_fwd = 0.0
+        self.accel_fwd = 0.0
+        self.tire_slip_active = False
+        self.shock_glitch_timer = 0.0
+
+    def effective_clearance_cm(self) -> float:
+        """Effective leading-edge ground clearance (cm) with bracket shape, pitch, & bracket bend."""
+        shape_bias = {
+            "wedge": -0.25,
+            "v_scoop": -0.10,
+            "u_cradle": 0.0,
+            "bumper": 0.30,
+        }.get(self.cfg.bracket_shape, 0.0)
+        # Hard acceleration squats rear (+clearance); hard braking dives nose (-clearance)
+        pitch_shift_cm = max(-0.26, min(0.28, self.accel_fwd * 0.032))
+        return max(0.05, self.cfg.bracket_clearance_cm + shape_bias + pitch_shift_cm + self.bracket_bend_cm)
+
+    def apply_localized_damage(self, world_hit_pos: Point3, dmg_amount: float, impact_speed: float) -> None:
+        """Route impact damage to left/right drivetrain, front bracket bend, or brief ESC shock."""
+        if dmg_amount <= 0.0:
+            return
+        self.integrity = max(0.0, self.integrity - dmg_amount)
+        fwd = self.forward_vec()
+        fwd_h = Vec3(fwd.x, fwd.y, 0.0)
+        if fwd_h.lengthSquared() > 1e-4:
+            fwd_h.normalize()
+        else:
+            fwd_h = Vec3(1.0, 0.0, 0.0)
+        left_h = Vec3(-fwd_h.y, fwd_h.x, 0.0)
+        rel = world_hit_pos - self.np.getPos()
+        local_fwd = rel.dot(fwd_h)
+        local_left = rel.dot(left_h)
+
+        # Side impacts weaken that side's drivetrain -> asymmetric steering pull until repaired
+        if local_left > 0.025:
+            self.left_drive_hp = max(0.38, self.left_drive_hp - dmg_amount * 0.011)
+        elif local_left < -0.025:
+            self.right_drive_hp = max(0.38, self.right_drive_hp - dmg_amount * 0.011)
+
+        # Heavy front hits slightly bend/loosen the front bracket, raising clearance until repaired
+        if local_fwd > 0.04 and dmg_amount > 1.5:
+            self.bracket_bend_cm = min(0.90, self.bracket_bend_cm + dmg_amount * 0.014)
+
+        # Extreme shock impact jars battery/ESC connector for a brief 0.10-0.18s micro-stutter
+        if impact_speed > 2.05:
+            self.shock_glitch_timer = max(
+                self.shock_glitch_timer,
+                min(0.18, 0.09 + (impact_speed - 2.05) * 0.07),
+            )
+
+    def wedge_scoop_power(self) -> float:
+        """How effectively this bracket shape slides under an opponent (0..1)."""
+        return {
+            "wedge": 1.0,
+            "v_scoop": 0.78,
+            "u_cradle": 0.50,
+            "bumper": 0.15,
+        }.get(self.cfg.bracket_shape, 0.35)
 
     def full_service(self) -> None:
-        """Free halftime maintenance: restore 100% integrity & fresh battery."""
+        """Free halftime maintenance: restore 100% integrity, drivetrain, bracket, thermals, & battery."""
         self.integrity = self.max_integrity
         self.battery_pct = 100.0
         self.live_voltage = self.cfg.voltage_v
+        self.motor_temp_c = 28.0
+        self.thermal_cutoff = False
+        self.stall_factor = 0.0
+        self.left_drive_hp = 1.0
+        self.right_drive_hp = 1.0
+        self.bracket_bend_cm = 0.0
+        self.shock_glitch_timer = 0.0
 
     def integrity_pct(self) -> float:
         return max(0.0, min(100.0, 100.0 * self.integrity / max(1.0, self.max_integrity)))
@@ -326,17 +422,75 @@ class BotPhysicsState:
         return self.up_vec().z < 0.35
 
     def apply_drive(self, left_cmd: float, right_cmd: float, dt: float, drain_battery: bool = True) -> None:
-        """Apply 4WD differential-drive forces, tire lateral grip, and battery drain."""
+        """Apply 4WD differential-drive forces, ESC ramp, stall thermals, tire grip, and battery drain."""
         left_cmd = max(-1.0, min(1.0, left_cmd))
         right_cmd = max(-1.0, min(1.0, right_cmd))
         self.last_cmd_l = left_cmd
         self.last_cmd_r = right_cmd
 
-        effort = 0.5 * (abs(left_cmd) + abs(right_cmd))
+        # ESC / DC motor spool-up & direction-reversal backlash (higher voltage spools snappier)
+        v_norm = (self.cfg.voltage_v - 12.0) / 12.0
+        spool_rate = 12.5 + 7.5 * v_norm  # 12.5/s at 12V, 20.0/s at 24V
+        for attr, target in (("eff_cmd_l", left_cmd), ("eff_cmd_r", right_cmd)):
+            cur = getattr(self, attr)
+            # Reversing across zero incurs slight commutator/gearbox backlash ramp
+            rate = spool_rate * (0.72 if (cur * target < -0.05) else 1.0)
+            step = rate * dt
+            if target > cur:
+                cur = min(target, cur + step)
+            else:
+                cur = max(target, cur - step)
+            setattr(self, attr, cur)
 
-        # Battery voltage sag & drain
+        cmd_l = self.eff_cmd_l * self.left_drive_hp
+        cmd_r = self.eff_cmd_r * self.right_drive_hp
+        effort = 0.5 * (abs(cmd_l) + abs(cmd_r))
+
+        # Brief receiver/ESC micro-stutter after extreme shock impacts
+        if self.shock_glitch_timer > 0.0:
+            self.shock_glitch_timer = max(0.0, self.shock_glitch_timer - dt)
+            shock_factor = 0.18
+        else:
+            shock_factor = 1.0
+
+        # Measure motor stall intensity (high throttle command while pinned/pushing at near-zero speed)
+        vel = self.body.getLinearVelocity()
+        ang_z = self.body.getAngularVelocity().z
+        fwd = self.forward_vec()
+        fwd_speed = vel.dot(fwd)
+        half_track = (self.cfg.chassis_width_cm * CM_TO_M) * 0.45
+        actual_motion = abs(fwd_speed) + abs(ang_z) * half_track
+        expected_motion = effort * max(0.5, self.perf["max_speed"])
+        if self.is_grounded() and effort > 0.30 and expected_motion > 0.25:
+            speed_ratio = actual_motion / expected_motion
+            raw_stall = max(0.0, min(1.0, (0.35 - speed_ratio) / 0.30)) * effort
+            self.stall_factor += (raw_stall - self.stall_factor) * min(1.0, dt * 8.0)
+        else:
+            self.stall_factor = max(0.0, self.stall_factor - dt * 6.0)
+
+        # Motor & ESC thermal model (normal driving warms mildly; stalled pushing heats rapidly)
+        ambient_c = 28.0
+        v_heat_scale = 0.72 + 0.48 * v_norm
+        heat_rate = (2.6 * effort * effort + 16.5 * self.stall_factor * self.stall_factor) * v_heat_scale
+        cool_rate = (0.14 + 0.08 * (1.0 - effort)) * max(0.0, self.motor_temp_c - ambient_c)
+        self.motor_temp_c = max(ambient_c, min(115.0, self.motor_temp_c + (heat_rate - cool_rate) * dt))
+
+        if self.motor_temp_c >= 105.0:
+            self.thermal_cutoff = True
+        elif self.motor_temp_c <= 90.0:
+            self.thermal_cutoff = False
+
+        if self.thermal_cutoff:
+            thermal_factor = 0.25
+        elif self.motor_temp_c > 80.0:
+            thermal_factor = 1.0 - 0.48 * ((self.motor_temp_c - 80.0) / 25.0)
+        else:
+            thermal_factor = 1.0
+
+        # Battery voltage sag (deepens under stall current) & drain (higher draw when stalled!)
+        stall_drain_mult = 1.0 + 1.85 * self.stall_factor
         if drain_battery and self.battery_pct > 0.0:
-            drain = (0.04 + 0.96 * effort) * self.perf["battery_drain_rate"] * 100.0 * dt
+            drain = (0.04 + 0.96 * effort * stall_drain_mult) * self.perf["battery_drain_rate"] * 100.0 * dt
             self.battery_pct = max(0.0, self.battery_pct - drain)
 
         batt_factor = 1.0
@@ -344,11 +498,11 @@ class BotPhysicsState:
             batt_factor = 0.0
             self.live_voltage = 0.0
         else:
-            # Realistic LiPo discharge curve: stays strong then sags under 25%
+            # Realistic LiPo discharge curve + extra voltage sag during high-amp motor stalls
             sag = 0.86 + 0.14 * min(1.0, self.battery_pct / 25.0)
-            load_drop = 1.0 - 0.04 * effort
+            load_drop = 1.0 - 0.04 * effort - 0.14 * self.stall_factor
             self.live_voltage = self.cfg.voltage_v * sag * load_drop
-            batt_factor = sag
+            batt_factor = sag * (1.0 - 0.10 * self.stall_factor)
 
         # Structural damage performance impact
         int_frac = self.integrity / max(1.0, self.max_integrity)
@@ -365,31 +519,37 @@ class BotPhysicsState:
             self.damage_wobble_phase += dt * 11.0
             wobble = (0.50 - int_frac) * 0.45 * math.sin(self.damage_wobble_phase)
 
-        power = batt_factor * dmg_factor
+        power = batt_factor * dmg_factor * thermal_factor * shock_factor
 
         # Animate wheel rotation cleanly around Y-axle matching exact ground rolling + slip
-        vel = self.body.getLinearVelocity()
-        ang_z = self.body.getAngularVelocity().z
-        fwd = self.forward_vec()
-        fwd_speed = vel.dot(fwd)
-        half_track = (self.cfg.chassis_width_cm * CM_TO_M) * 0.45
         wheel_r = (self.cfg.wheel_diameter_cm * 0.5) * CM_TO_M
         if self.is_grounded():
             v_l = fwd_speed - ang_z * half_track
             v_r = fwd_speed + ang_z * half_track
-            cmd_v_l = left_cmd * self.perf["max_speed"] * power
-            cmd_v_r = right_cmd * self.perf["max_speed"] * power
+            cmd_v_l = cmd_l * self.perf["max_speed"] * power
+            cmd_v_r = cmd_r * self.perf["max_speed"] * power
             self.wheel_spin_l += ((v_l + (cmd_v_l - v_l) * 0.25) / wheel_r) * dt
             self.wheel_spin_r += ((v_r + (cmd_v_r - v_r) * 0.25) / wheel_r) * dt
         else:
-            self.wheel_spin_l += ((left_cmd * self.perf["max_speed"] * power) / wheel_r) * dt
-            self.wheel_spin_r += ((right_cmd * self.perf["max_speed"] * power) / wheel_r) * dt
+            self.wheel_spin_l += ((cmd_l * self.perf["max_speed"] * power) / wheel_r) * dt
+            self.wheel_spin_r += ((cmd_r * self.perf["max_speed"] * power) / wheel_r) * dt
 
         if not self.is_grounded():
+            self.lift_fraction = max(0.0, self.lift_fraction - dt * 2.5)
+            self.traction_scale = 0.0
+            self.floor_scrape_active = False
             return
 
-        throttle = 0.5 * (left_cmd + right_cmd)
-        steer = 0.5 * (right_cmd - left_cmd) + wobble  # +steer = CCW (+Z yaw / turn left)
+        # Smoothly decay wedge-lift traction penalty once opponent releases us
+        self.lift_fraction = max(0.0, self.lift_fraction - dt * 4.2)
+        # Also penalize traction naturally if chassis is physically tilted or elevated off the floor
+        z_lift = max(0.0, (self.np.getZ() - (self.com_z + 0.008)) / 0.025)
+        tilt_lift = max(0.0, (0.985 - self.up_vec().z) / 0.08)
+        combined_lift = min(1.0, max(self.lift_fraction, min(0.85, z_lift * 0.65 + tilt_lift * 0.45)))
+        self.traction_scale = max(0.28, 1.0 - 0.68 * combined_lift)
+
+        throttle = 0.5 * (cmd_l + cmd_r)
+        steer = 0.5 * (cmd_r - cmd_l) + wobble  # +steer = CCW (+Z yaw / turn left)
 
         # Horizontal forward & lateral axes
         fwd_h = Vec3(fwd.x, fwd.y, 0.0)
@@ -401,29 +561,56 @@ class BotPhysicsState:
         v_fwd = vel.dot(fwd_h)
         v_lat = vel.dot(lat_h)
 
+        # Smoothed longitudinal acceleration for weight-transfer pitch dive/squat
+        raw_accel = max(-10.0, min(10.0, (v_fwd - self.prev_v_fwd) / max(dt, 1.0 / 240.0)))
+        self.accel_fwd += (raw_accel - self.accel_fwd) * min(1.0, dt * 10.0)
+        self.prev_v_fwd = v_fwd
+
         max_spd = self.perf["max_speed"] * max(0.15, power)
-        drive_f = self.perf["drive_force"] * power
+        drive_f = self.perf["drive_force"] * power * self.traction_scale
 
         # Longitudinal thrust with smooth motor torque curve (strong low-end torque, tapers near max_spd)
         if power > 0.0 and abs(throttle) > 0.02:
             target_v = throttle * max_spd
             dv = target_v - v_fwd
-            thrust = max(-drive_f, min(drive_f, dv * self.cfg.weight_kg * 7.2))
+            thrust = max(-drive_f, min(drive_f, dv * self.cfg.weight_kg * 7.2 * self.traction_scale))
             self.body.applyCentralForce(fwd_h * thrust)
         else:
             # Motor regenerative / gear braking when neutral
-            brake = -v_fwd * self.cfg.weight_kg * 3.8
+            brake = -v_fwd * self.cfg.weight_kg * 3.8 * self.traction_scale
             self.body.applyCentralForce(fwd_h * brake)
+
+        # Ultra-low bracket clearance (< 0.75 cm) risks subtle floor-seam scraping at high speed
+        self.floor_scrape_active = False
+        if self.cfg.bracket_clearance_cm < 0.75 and abs(v_fwd) > 0.85:
+            px = self.np.getX()
+            near_seam = abs(px) < 0.032 or abs(abs(px) - 0.76) < 0.032
+            if near_seam:
+                self.floor_scrape_active = True
+                scrape_sev = (0.75 - self.cfg.bracket_clearance_cm) / 0.45
+                scrape_drag = -math.copysign(1.0, v_fwd) * self.cfg.weight_kg * (1.8 + 2.4 * scrape_sev) * min(1.4, abs(v_fwd))
+                self.body.applyCentralForce(fwd_h * scrape_drag)
 
         # Track drift & wheel-spin intensity for rear-wheel dust puffs
         stalled_spin = max(0.0, effort - (abs(v_fwd) / max(0.4, max_spd)))
         self.drift_intensity = max(0.0, min(1.0, max((abs(v_lat) - 0.38) / 0.85, (stalled_spin - 0.42) * 1.4)))
 
-        # Anisotropic lateral tire friction (relaxes slightly when gliding along wooden boundary walls)
+        # Non-linear tire slip curve: peak static grip up to slip threshold, then kinetic slide (~74% peak)
         wall_relax = 0.55 if self.wall_contact_active else 1.0
-        lat_force = -v_lat * self.cfg.weight_kg * self.perf["lateral_grip"] * wall_relax
-        max_lat = self.cfg.weight_kg * 9.81 * (0.70 + 0.75 * self.cfg.tire_grip) * wall_relax
-        lat_force = max(-max_lat, min(max_lat, lat_force))
+        grip_mult = wall_relax * self.traction_scale
+        peak_lat = self.cfg.weight_kg * 9.81 * (0.72 + 0.78 * self.cfg.tire_grip) * grip_mult
+        v_lat_peak = 0.18 + 0.24 * self.cfg.tire_grip
+        abs_vlat = abs(v_lat)
+        if abs_vlat <= v_lat_peak:
+            self.tire_slip_active = False
+            lat_force = -v_lat * self.cfg.weight_kg * self.perf["lateral_grip"] * grip_mult
+            lat_force = max(-peak_lat, min(peak_lat, lat_force))
+        else:
+            # Past peak tire slip: break into controllable kinetic drift plateau
+            self.tire_slip_active = True
+            excess = min(1.0, (abs_vlat - v_lat_peak) / 0.75)
+            slide_mu = 1.0 - 0.26 * excess
+            lat_force = -math.copysign(peak_lat * slide_mu, v_lat)
         self.body.applyCentralForce(lat_h * lat_force)
 
         # Skid-steer yaw torque (inertia- & dt-bounded so compact bots & low FPS stay rock-solid)
@@ -442,16 +629,38 @@ class BotPhysicsState:
         yaw_torque = max(-self.perf["turn_torque"], min(self.perf["turn_torque"], yaw_torque))
         self.body.applyTorque(Vec3(0.0, 0.0, yaw_torque))
 
-        # Strong level-ride pitch/roll stabilization bounded by inertia & dt (prevents Euler over-damping!)
+        # Height / CoG weight-transfer pitch (squat/dive) & cornering body roll (real CoG height mechanics!)
+        cog_h_w = self.cfg.chassis_height_cm / max(12.0, self.cfg.chassis_width_cm)
+        cog_h_l = self.cfg.chassis_height_cm / max(12.0, self.cfg.chassis_length_cm)
+        h_m = self.cfg.chassis_height_cm * CM_TO_M
         up = self.up_vec()
         if up.z > 0.45:
+            # Longitudinal pitch torque: accel_fwd > 0 squats rear (nose up), braking dives nose
+            pitch_cap = 0.18 * i_tilt / eff_dt
+            pitch_tau = max(-pitch_cap, min(pitch_cap, -self.accel_fwd * self.cfg.weight_kg * (h_m * 0.42)))
+            # Centrifugal cornering roll torque: F_lat * CoG_height lifts inside wheels on tall narrow builds
+            lat_accel = max(-9.0, min(9.0, v_fwd * ang_vel.z))
+            if up.z > 0.992:
+                # Cap relative to gravity tipping torque m*g*(W/2) so tall bots visibly lean 2-6 deg without flipping
+                grav_tip = self.cfg.weight_kg * 9.81 * (self.cfg.chassis_width_cm * CM_TO_M * 0.5)
+                roll_cap = grav_tip * 1.45
+                roll_tau = max(
+                    -roll_cap,
+                    min(roll_cap, -lat_accel * self.cfg.weight_kg * (h_m * 0.68) * cog_h_w),
+                )
+            else:
+                roll_tau = 0.0
+            wt_torque = lat_h * pitch_tau + fwd_h * roll_tau
+
             tilt_axis = up.cross(Vec3(0, 0, 1))
-            k_p = min(self.cfg.weight_kg * 4.6, 0.38 * i_tilt / (eff_dt * eff_dt))
+            lift_relax = 1.0 - 0.55 * self.lift_fraction
+            cog_stiff = max(0.75, min(1.15, 1.18 - 0.32 * cog_h_w))
+            k_p = min(self.cfg.weight_kg * 4.6 * lift_relax * cog_stiff, 0.38 * i_tilt / (eff_dt * eff_dt))
             k_d = min(self.cfg.weight_kg * 0.72, 0.58 * i_tilt / eff_dt)
             self.body.applyTorque(
                 Vec3(
-                    tilt_axis.x * k_p - ang_vel.x * k_d,
-                    tilt_axis.y * k_p - ang_vel.y * k_d,
+                    tilt_axis.x * k_p - ang_vel.x * k_d + wt_torque.x,
+                    tilt_axis.y * k_p - ang_vel.y * k_d + wt_torque.y,
                     0.0,
                 )
             )
@@ -486,6 +695,7 @@ class RoboSoccerPhysics:
         self._damage_cd: float = 0.0
         self._recoil_cd: float = 0.0
         self._ball_spin_cd: float = 0.0
+        self._pinch_cd: float = 0.0
         self.reset_kickoff()
 
     def _add_static_box(
@@ -565,17 +775,17 @@ class RoboSoccerPhysics:
                 0.45,
             )
 
-            # Recessed goal box colliders (back, two sides, roof)
+            # Recessed goal box colliders (soft low-restitution net back, two sides, roof)
             g_back_x = sign_x * (ARENA_HALF_L + GOAL_DEPTH + 0.05)
-            self._add_static_box(f"gback_{tag}", (0.10, GOAL_WIDTH + 0.12, GOAL_HEIGHT + 0.10), (g_back_x, 0.0, (GOAL_HEIGHT + 0.10) * 0.5), 0.35, 0.18)
+            self._add_static_box(f"gback_{tag}", (0.10, GOAL_WIDTH + 0.12, GOAL_HEIGHT + 0.10), (g_back_x, 0.0, (GOAL_HEIGHT + 0.10) * 0.5), 0.55, 0.04)
             g_cx = sign_x * (ARENA_HALF_L + GOAL_DEPTH * 0.5)
             for y_sign in (-1.0, 1.0):
                 self._add_static_box(
                     f"gside_{tag}_{y_sign}",
                     (GOAL_DEPTH + 0.06, 0.08, GOAL_HEIGHT + 0.10),
                     (g_cx, y_sign * (GOAL_HALF_W + 0.04), (GOAL_HEIGHT + 0.10) * 0.5),
-                    0.30,
-                    0.25,
+                    0.45,
+                    0.08,
                 )
             self._add_static_box(
                 f"groof_{tag}",
@@ -640,6 +850,7 @@ class RoboSoccerPhysics:
         self._damage_cd = max(0.0, self._damage_cd - dt)
         self._recoil_cd = max(0.0, self._recoil_cd - dt)
         self._ball_spin_cd = max(0.0, self._ball_spin_cd - dt)
+        self._pinch_cd = max(0.0, self._pinch_cd - dt)
 
         # Snapshot pre-step velocities for clean impact-speed evaluation
         pre_vel_a = Vec3(self.bots[TEAM_A].body.getLinearVelocity())
@@ -676,13 +887,27 @@ class RoboSoccerPhysics:
 
         # Keep ball velocity bounded & mostly grounded (matches low-bounce competition ball)
         bv = self.ball_body.getLinearVelocity()
-        if bv.z > 0.75:
-            self.ball_body.setLinearVelocity(Vec3(bv.x, bv.y, 0.75))
-        if self.ball_np.getZ() > 0.35 or abs(self.ball_np.getX()) > ARENA_HALF_L + GOAL_DEPTH + 0.3 or abs(self.ball_np.getY()) > ARENA_HALF_W + 0.3:
+        if bv.z > 0.98:
+            self.ball_body.setLinearVelocity(Vec3(bv.x, bv.y, 0.98))
+            bv = self.ball_body.getLinearVelocity()
+
+        # Soft goal-net mesh absorption: deaden ball energy inside the recessed goal pocket
+        bp_now = self.ball_np.getPos()
+        if abs(bp_now.x) > ARENA_HALF_L + BALL_RADIUS * 0.65 and abs(bp_now.y) <= GOAL_HALF_W + 0.05:
+            net_damp = max(0.25, 1.0 - 7.5 * dt)
+            self.ball_body.setLinearVelocity(Vec3(bv.x * net_damp, bv.y * net_damp, bv.z * net_damp))
+            ba_now = self.ball_body.getAngularVelocity()
+            self.ball_body.setAngularVelocity(ba_now * net_damp)
+
+        if bp_now.z > 0.35 or abs(bp_now.x) > ARENA_HALF_L + GOAL_DEPTH + 0.3 or abs(bp_now.y) > ARENA_HALF_W + 0.3:
             self.reset_ball_center()
 
         report = CollisionReport()
         report.bot_drift_intensity = [self.bots[TEAM_A].drift_intensity, self.bots[TEAM_B].drift_intensity]
+        report.bot_overheat = [
+            max(0.0, min(1.0, (self.bots[TEAM_A].motor_temp_c - 78.0) / 27.0)),
+            max(0.0, min(1.0, (self.bots[TEAM_B].motor_temp_c - 78.0) / 27.0)),
+        ]
         self._analyze_contacts(report, pre_vel_a, pre_vel_b, pre_ball_v, dt, apply_damage)
         self._check_goals(report)
         return report
@@ -754,6 +979,41 @@ class RoboSoccerPhysics:
                 if fwd_b.lengthSquared() > 1e-4:
                     fwd_b.normalize()
 
+                # Wedge-on-Wedge Under-Scoop & Ground-Clearance Duel:
+                # A lower front wedge gets underneath a higher opponent's lip/side, tilting its wheels
+                # slightly off the plywood so it loses traction without launching it over the bot.
+                clear_a = bot_a.effective_clearance_cm()
+                clear_b = bot_b.effective_clearance_cm()
+                for scooper, victim, s_fwd, v_fwd, dir_sv, s_clear, v_clear, pre_vs in (
+                    (bot_a, bot_b, fwd_a, fwd_b, n_ab, clear_a, clear_b, pre_vel_a),
+                    (bot_b, bot_a, fwd_b, fwd_a, -n_ab, clear_b, clear_a, pre_vel_b),
+                ):
+                    front_align = s_fwd.dot(dir_sv)
+                    if front_align < 0.52:
+                        continue
+                    pushing = (pre_vs.dot(dir_sv) > 0.10) or (0.5 * (scooper.last_cmd_l + scooper.last_cmd_r) > 0.20)
+                    if not pushing:
+                        continue
+                    # Side-hits on an opponent's flank also allow low wedges to scoop underneath the chassis
+                    is_flank_hit = abs(v_fwd.dot(dir_sv)) < 0.45
+                    clear_adv = (v_clear - s_clear) + (0.45 if is_flank_hit and s_clear <= 1.25 else 0.0)
+                    scoop_pwr = scooper.wedge_scoop_power()
+                    if clear_adv >= 0.22 and scoop_pwr >= 0.35:
+                        lift_str = max(0.25, min(1.0, (clear_adv - 0.10) / 1.35)) * scoop_pwr
+                        victim.lift_fraction = max(victim.lift_fraction, min(1.0, lift_str * 0.92))
+                        report.wedge_lift_victim = victim.team
+                        # Controlled tilt torque lifting the contacted edge of the victim (axis = dir_sv x +Z)
+                        tilt_axis = Vec3(dir_sv.y, -dir_sv.x, 0.0)
+                        if victim.up_vec().z > 0.94:
+                            v_inertia = victim.body.getInertia()
+                            v_i_tilt = max(0.0015, min(float(v_inertia.x), float(v_inertia.y)))
+                            tilt_mag = min(victim.cfg.weight_kg * 0.95 * lift_str, 0.16 * v_i_tilt / max(dt, 1.0 / 240.0))
+                            victim.body.applyTorque(tilt_axis * tilt_mag)
+                        # Tiny vertical unweighting so wheels visibly lose contact without ever jumping over
+                        v_vel = victim.body.getLinearVelocity()
+                        if victim.np.getZ() < victim.com_z + 0.018 and v_vel.z < 0.08:
+                            victim.body.setLinearVelocity(Vec3(v_vel.x, v_vel.y, min(0.08, v_vel.z + 0.045 * lift_str)))
+
                 a_behind_b = n_ab.dot(fwd_b) > 0.62 and fwd_a.dot(n_ab) > 0.45 and pre_vel_a.dot(n_ab) > 0.55
                 b_behind_a = (-n_ab).dot(fwd_a) > 0.62 and fwd_b.dot(-n_ab) > 0.45 and pre_vel_b.dot(-n_ab) > 0.55
 
@@ -776,8 +1036,8 @@ class RoboSoccerPhysics:
                     elif offender == TEAM_B:
                         dmg_a *= 1.85
                         dmg_b *= 0.60
-                    bot_a.integrity = max(0.0, bot_a.integrity - dmg_a)
-                    bot_b.integrity = max(0.0, bot_b.integrity - dmg_b)
+                    bot_a.apply_localized_damage(c_pt, dmg_a, impact_spd)
+                    bot_b.apply_localized_damage(c_pt, dmg_b, impact_spd)
 
                 if offender is not None:
                     self._rear_foul_cd[offender] = REAR_FOUL_COOLDOWN_SEC
@@ -819,17 +1079,72 @@ class RoboSoccerPhysics:
                 self._ball_spin_cd = 0.06
                 # Off-center wedge/bracket contact imparts Z-axis side-spin (English) onto the ball
                 fwd = bot.forward_vec()
-                left = Vec3(-fwd.y, fwd.x, 0.0)
-                if left.lengthSquared() > 1e-4:
-                    left.normalize()
+                fwd_h = Vec3(fwd.x, fwd.y, 0.0)
+                if fwd_h.lengthSquared() > 1e-4:
+                    fwd_h.normalize()
+                left = Vec3(-fwd_h.y, fwd_h.x, 0.0)
                 lat_off = (bp - bot.np.getPos()).dot(left)
                 bot_yaw = bot.body.getAngularVelocity().z
                 spin_kick = (-lat_off * hit_spd * 58.0) + (bot_yaw * 2.2)
                 cur_ang = self.ball_body.getAngularVelocity()
                 new_z = max(-22.0, min(22.0, cur_ang.z + spin_kick))
-                self.ball_body.setAngularVelocity(Vec3(cur_ang.x, cur_ang.y, new_z))
 
-        # 2b. Ball spin-coupled wooden wall rebound (strict 90-degree corners preserved!)
+                # Wedge loft & topspin/backspin: sloped wedges chip fast balls slightly airborne with backspin,
+                # while blunt/tall bumpers impart mild topspin roll.
+                new_ax, new_ay = cur_ang.x, cur_ang.y
+                if hit_spd > 1.15 and pre_vb.dot(fwd_h) > 0.75:
+                    if bot.cfg.bracket_shape in ("wedge", "v_scoop"):
+                        loft_scale = 1.0 if bot.cfg.bracket_shape == "wedge" else 0.72
+                        loft_vz = min(0.92, (0.48 + (hit_spd - 1.15) * 0.34) * loft_scale)
+                        cur_bv = self.ball_body.getLinearVelocity()
+                        if cur_bv.z < loft_vz:
+                            self.ball_body.setLinearVelocity(Vec3(cur_bv.x, cur_bv.y, loft_vz))
+                        # Backspin around horizontal left axis (-left * spin)
+                        bs = min(14.0, hit_spd * 3.8 * loft_scale)
+                        new_ax -= left.x * bs
+                        new_ay -= left.y * bs
+                    else:
+                        # Topspin around +left axis
+                        ts = min(10.0, hit_spd * 2.4)
+                        new_ax += left.x * ts
+                        new_ay += left.y * ts
+
+                self.ball_body.setAngularVelocity(
+                    Vec3(
+                        max(-24.0, min(24.0, new_ax)),
+                        max(-24.0, min(24.0, new_ay)),
+                        new_z,
+                    )
+                )
+
+        # 2a. Pinch-Shots! (Squeezing the ball between two bots OR between a bot and a wooden wall)
+        if self._pinch_cd <= 0.0:
+            # Bot-vs-Bot pinch shot
+            if touch_a and touch_b:
+                ab_vec = bot_b.np.getPos() - bot_a.np.getPos()
+                ab_vec.z = 0.0
+                ab_len = ab_vec.length()
+                if ab_len > 1e-4:
+                    ab_dir = ab_vec / ab_len
+                    closing_ab = (pre_vel_a - pre_vel_b).dot(ab_dir)
+                    if closing_ab > 0.75:
+                        self._pinch_cd = 0.24
+                        perp = Vec3(-ab_dir.y, ab_dir.x, 0.0)
+                        mid = (bot_a.np.getPos() + bot_b.np.getPos()) * 0.5
+                        side_sign = 1.0 if (bp - mid).dot(perp) >= 0.0 else -1.0
+                        pinch_dir = perp * side_sign
+                        pop_spd = min(4.2, 1.55 + closing_ab * 0.95)
+                        cur_bv = self.ball_body.getLinearVelocity()
+                        self.ball_body.setLinearVelocity(
+                            Vec3(
+                                cur_bv.x * 0.35 + pinch_dir.x * pop_spd,
+                                cur_bv.y * 0.35 + pinch_dir.y * pop_spd,
+                                min(0.45, max(cur_bv.z, 0.22)),
+                            )
+                        )
+                        report.pinch_shot_speed = pop_spd
+
+        # 2b. Ball spin-coupled wooden wall rebound + Bot-Wall Pinch-Shot (strict 90-deg corners preserved!)
         b_post_v = self.ball_body.getLinearVelocity()
         b_ang = self.ball_body.getAngularVelocity()
         ball_wall_normals: List[Vec3] = []
@@ -838,19 +1153,50 @@ class RoboSoccerPhysics:
         if abs(bp.x) > ARENA_HALF_L - BALL_RADIUS - 0.012 and abs(bp.y) > GOAL_HALF_W:
             ball_wall_normals.append(Vec3(-1.0 if bp.x > 0 else 1.0, 0.0, 0.0))
         if ball_wall_normals:
-            dv_ball = (pre_ball_v - b_post_v).length()
-            if dv_ball > 0.35:
-                report.ball_wall_hit_speed = dv_ball
-                # Convert part of ball Z-spin into tangential kick off the wooden wall(s)
-                avg_n = Vec3(0.0, 0.0, 0.0)
-                for wn in ball_wall_normals:
-                    avg_n += wn
-                if avg_n.lengthSquared() > 1e-4:
-                    avg_n.normalize()
-                    tang = Vec3(-avg_n.y, avg_n.x, 0.0)
+            avg_n = Vec3(0.0, 0.0, 0.0)
+            for wn in ball_wall_normals:
+                avg_n += wn
+            if avg_n.lengthSquared() > 1e-4:
+                avg_n.normalize()
+                tang = Vec3(-avg_n.y, avg_n.x, 0.0)
+                # Bot-Wall pinch shot: bot squeezing ball into wooden wall at an angle pops it rapidly along wall
+                if self._pinch_cd <= 0.0:
+                    for touched, bot, pre_vb in ((touch_a, bot_a, pre_vel_a), (touch_b, bot_b, pre_vel_b)):
+                        if not touched:
+                            continue
+                        into_w = pre_vb.dot(-avg_n)
+                        along_w = pre_vb.dot(tang)
+                        if into_w > 0.55 and abs(along_w) > 0.22:
+                            self._pinch_cd = 0.24
+                            esc_sign = 1.0 if along_w >= 0.0 else -1.0
+                            pop_spd = min(4.4, 1.50 + into_w * 0.85 + abs(along_w) * 0.55)
+                            esc_dir = tang * (0.90 * esc_sign) + avg_n * 0.30
+                            esc_dir.normalize()
+                            self.ball_body.setLinearVelocity(
+                                Vec3(esc_dir.x * pop_spd, esc_dir.y * pop_spd, min(0.35, max(b_post_v.z, 0.14)))
+                            )
+                            b_post_v = self.ball_body.getLinearVelocity()
+                            report.pinch_shot_speed = pop_spd
+                            break
+
+                dv_ball = (pre_ball_v - b_post_v).length()
+                if dv_ball > 0.35:
+                    report.ball_wall_hit_speed = dv_ball
+                    # Convert part of ball Z-spin into tangential kick off the wooden wall(s)
                     kick = b_ang.z * BALL_RADIUS * 0.55
                     self.ball_body.setLinearVelocity(b_post_v + tang * kick)
                     self.ball_body.setAngularVelocity(Vec3(b_ang.x, b_ang.y, b_ang.z * 0.55))
+
+        # 2c. Spin-coupled floor bounce (topspin kicks forward on landing, backspin checks/brakes)
+        if bp.z <= BALL_RADIUS + 0.012 and pre_ball_v.z < -0.18:
+            b_cur = self.ball_body.getLinearVelocity()
+            b_sp = self.ball_body.getAngularVelocity()
+            # Surface contact velocity due to horizontal spin: omega x r_down where r_down = (0, 0, -R)
+            # (wx, wy, wz) x (0, 0, -R) = (-wy * R, wx * R, 0)
+            kick_x = -b_sp.y * BALL_RADIUS * 0.42
+            kick_y = b_sp.x * BALL_RADIUS * 0.42
+            self.ball_body.setLinearVelocity(Vec3(b_cur.x + kick_x, b_cur.y + kick_y, b_cur.z))
+            self.ball_body.setAngularVelocity(Vec3(b_sp.x * 0.72, b_sp.y * 0.72, b_sp.z))
 
         # 3. Exact Metal-on-Wood Wall Sliding, Glancing Deflection, & Hard Wall Thuds
         for idx, bot in enumerate(self.bots):
@@ -900,6 +1246,10 @@ class RoboSoccerPhysics:
                         # Project forward drive along wooden boundary minus material sliding friction
                         glide_boost = (1.0 - mu_wall * 2.5) * bot.cfg.weight_kg * 5.6 * (along_wall * along_wall)
                         bot.body.applyCentralForce(desired_tang * glide_boost)
+                    elif abs(into_wall) <= 0.18 and abs(post_vt) > 0.25:
+                        # Exposed outer rubber tires scrubbing parallel against the wooden wall add mild rubber drag
+                        rubber_drag = -math.copysign(1.0, post_vt) * bot.cfg.weight_kg * (1.1 + 1.4 * bot.cfg.tire_grip)
+                        bot.body.applyCentralForce(tang * rubber_drag)
 
                 # Record sliding speed for continuous wood-scrape sound
                 report.wall_slide_speeds[idx] = abs(post_vt)

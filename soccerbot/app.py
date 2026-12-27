@@ -734,6 +734,10 @@ class RoboSoccerApp(ShowBase):
                 bot = phys.bots[i]
                 rear_pos = bot.np.getPos() - bot.forward_vec() * 0.08
                 self.fx.maybe_spawn_tire_dust(i, rear_pos, bot.body.getLinearVelocity(), report.bot_drift_intensity[i])
+            if report.bot_overheat[i] > 0.15:
+                bot = phys.bots[i]
+                top_pos = bot.np.getPos() + Vec3(0.0, 0.0, 0.06)
+                self.fx.maybe_spawn_tire_dust(i, top_pos, Vec3(0.0, 0.0, 0.25), report.bot_overheat[i] * 0.9)
 
         self.audio.update_wall_scrape(max(report.wall_slide_speeds))
 
@@ -755,7 +759,9 @@ class RoboSoccerApp(ShowBase):
             if report.bot_collision_speed > 1.25:
                 self._shake_trauma = min(1.0, self._shake_trauma + min(0.55, (report.bot_collision_speed - 1.05) * 0.26))
 
-        if report.ball_hit_speed > 0.25:
+        if report.pinch_shot_speed > 0.5:
+            self.audio.play_impact(self.sim_time, max(report.pinch_shot_speed, 1.8), is_ball=True)
+        elif report.ball_hit_speed > 0.25:
             self.audio.play_impact(self.sim_time, report.ball_hit_speed, is_ball=True)
         if report.ball_wall_hit_speed > 0.40:
             self.audio.play_impact(self.sim_time, report.ball_wall_hit_speed * 0.85, is_ball=True)
